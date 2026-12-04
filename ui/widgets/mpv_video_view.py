@@ -63,6 +63,8 @@ def _should_suppress_overlay(target_view) -> bool:
             return True
         if getattr(win, "_project_loading_in_progress", False):
             return True
+        if getattr(target_view, "qt_video_surface", None) is not None:
+            return False
         app = QApplication.instance()
         if app is not None:
             if app.activeModalWidget() is not None:
@@ -93,6 +95,8 @@ def _clipped_view_local_rect(target_view: QWidget, local_rect: QRect | QRectF) -
     if isinstance(local_rect, QRectF):
         local_rect = local_rect.toRect()
     clipped = local_rect.intersected(target_view.rect())
+    if getattr(target_view, "qt_video_surface", None) is not None:
+        return clipped
     try:
         vis_reg = target_view.visibleRegion()
         if not vis_reg.isEmpty():
@@ -105,6 +109,13 @@ def _clipped_view_local_rect(target_view: QWidget, local_rect: QRect | QRectF) -
     except Exception:
         pass
     return clipped
+
+
+def _overlay_geometry(view, overlay, rect):
+    top_left = rect.topLeft()
+    if overlay.isWindow():
+        top_left = view.mapToGlobal(top_left)
+    return QRect(top_left, rect.size())
 
 
 def _draw_layer_badge(painter: QPainter, rect: QRectF, label: str, accent_color: QColor, active: bool = False) -> None:
@@ -876,8 +887,7 @@ class _BlurRegionOverlayWindow(QWidget):
             return
         self._offset_x = float(target_rect.left() - clipped_rect.left())
         self._offset_y = float(target_rect.top() - clipped_rect.top())
-        top_left = self._target_view.mapToGlobal(clipped_rect.topLeft())
-        geometry = QRect(top_left, clipped_rect.size())
+        geometry = _overlay_geometry(self._target_view, self, clipped_rect)
         if self.geometry() != geometry:
             self.setGeometry(geometry)
         self.show()
@@ -907,7 +917,7 @@ class _BlurRegionOverlayWindow(QWidget):
             pass
 
     def eventFilter(self, watched, event):
-        if not _is_valid_qobject(self):
+        if not _is_valid_qobject(self) or not self.isWindow():
             return False
         try:
             if self._main_window is not None and watched is self._main_window:
@@ -1171,9 +1181,10 @@ class _BlurRegionOverlayWindow(QWidget):
         # backing surface before repainting; otherwise stale pixels from a
         # prior active region can remain as dark rectangles in inactive
         # regions after the timeline selection changes.
-        painter.setCompositionMode(QPainter.CompositionMode_Source)
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
-        painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        if self.isWindow():
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
         for index, _region in enumerate(self._regions):
             rect = self.region_rect(index)
             if rect.width() <= 0 or rect.height() <= 0:
@@ -1294,8 +1305,7 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
             return
         self._offset_x = float(target_rect.left() - clipped_rect.left())
         self._offset_y = float(target_rect.top() - clipped_rect.top())
-        top_left = self._target_view.mapToGlobal(clipped_rect.topLeft())
-        geometry = QRect(top_left, clipped_rect.size())
+        geometry = _overlay_geometry(self._target_view, self, clipped_rect)
         if self.geometry() != geometry:
             self.setGeometry(geometry)
         self.show()
@@ -1331,8 +1341,7 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
             return
         self._offset_x = float(target_rect.left() - clipped_rect.left())
         self._offset_y = float(target_rect.top() - clipped_rect.top())
-        top_left = self._target_view.mapToGlobal(clipped_rect.topLeft())
-        new_geom = QRect(top_left, clipped_rect.size())
+        new_geom = _overlay_geometry(self._target_view, self, clipped_rect)
         if self.geometry() != new_geom:
             self.setGeometry(new_geom)
 
@@ -1441,9 +1450,10 @@ class _LogoRegionOverlayWindow(_BlurRegionOverlayWindow):
         painter.setRenderHint(QPainter.Antialiasing)
         if getattr(self, "_offset_x", 0.0) != 0.0 or getattr(self, "_offset_y", 0.0) != 0.0:
             painter.translate(self._offset_x, self._offset_y)
-        painter.setCompositionMode(QPainter.CompositionMode_Source)
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
-        painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        if self.isWindow():
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
         if self._target_view is not None:
             painter.setClipRect(self._target_view.get_preview_canvas_rect())
         for index, _region in enumerate(self._regions):
@@ -1630,8 +1640,7 @@ class _MaskRegionOverlayWindow(_BlurRegionOverlayWindow):
             return
         self._offset_x = float(target_rect.left() - clipped_rect.left())
         self._offset_y = float(target_rect.top() - clipped_rect.top())
-        top_left = self._target_view.mapToGlobal(clipped_rect.topLeft())
-        new_geom = QRect(top_left, clipped_rect.size())
+        new_geom = _overlay_geometry(self._target_view, self, clipped_rect)
         if self.geometry() != new_geom:
             self.setGeometry(new_geom)
 
@@ -1654,9 +1663,10 @@ class _MaskRegionOverlayWindow(_BlurRegionOverlayWindow):
         painter.setRenderHint(QPainter.Antialiasing)
         if getattr(self, "_offset_x", 0.0) != 0.0 or getattr(self, "_offset_y", 0.0) != 0.0:
             painter.translate(self._offset_x, self._offset_y)
-        painter.setCompositionMode(QPainter.CompositionMode_Source)
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
-        painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        if self.isWindow():
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
         if self._target_view is not None:
             painter.setClipRect(self._target_view.get_preview_canvas_rect())
         for index, _region in enumerate(self._regions):
@@ -1765,7 +1775,7 @@ class _TextLayerOverlayWindow(QWidget):
         self.hide()
 
     def eventFilter(self, watched, event):
-        if not _is_valid_qobject(self):
+        if not _is_valid_qobject(self) or not self.isWindow():
             return False
         try:
             if self._main_window is not None and watched is self._main_window:
@@ -1851,8 +1861,7 @@ class _TextLayerOverlayWindow(QWidget):
         self._offset_y = float(canvas_rect.top() - clipped_rect.top())
         self._canvas_width = float(canvas_rect.width())
         self._canvas_height = float(canvas_rect.height())
-        top_left = self._target_view.mapToGlobal(clipped_rect.topLeft())
-        self.setGeometry(QRect(top_left, clipped_rect.size()))
+        self.setGeometry(_overlay_geometry(self._target_view, self, clipped_rect))
         self._update_input_mask()
 
     def _update_input_mask(self):
@@ -2035,6 +2044,8 @@ class MpvVideoView(QWidget):
 
     def __init__(self, parent=None, *, native_surface=True):
         super().__init__(parent)
+        self.uses_native_video_surface = native_surface
+        self.qt_video_surface = None
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setStyleSheet("background-color: black; border-radius: 10px;")
         self.setMinimumSize(320, 180)
@@ -2072,6 +2083,8 @@ class MpvVideoView(QWidget):
         # established preview path.
         self.text_overlay = None
         self.video_surface = QWidget(self)
+        if native_surface:
+            self.video_surface.setAttribute(Qt.WA_DontCreateNativeAncestors)
         self.video_surface.setAttribute(Qt.WA_NativeWindow, native_surface)
         self.video_surface.setAttribute(Qt.WA_NoSystemBackground, True)
         self.video_surface.setAutoFillBackground(True)
@@ -2195,9 +2208,40 @@ class MpvVideoView(QWidget):
     def _sync_preview_stack(self):
         self._update_preview_clip_mask()
         self._update_video_surface_mask()
+        if self.qt_video_surface is not None:
+            self.qt_video_surface.sync_geometry()
         self.video_surface.lower()
         self._sync_overlay_stack_order()
         self.ratio_badge.raise_()
+
+    def attach_qt_video_surface(self):
+        """Keep the editor overlays when the Qt player supplies video instead."""
+        if self.qt_video_surface is None:
+            from .video_view import QtVideoSurface
+
+            if self.uses_native_video_surface:
+                native_surface = self.video_surface
+                native_surface.hide()
+                native_surface.deleteLater()
+                self.video_surface = QWidget(self)
+                self.video_surface.setAttribute(Qt.WA_NativeWindow, False)
+                self.video_surface.setGeometry(self._video_surface_rect())
+                self.video_surface.show()
+            self.qt_video_surface = QtVideoSurface(self)
+            self.uses_native_video_surface = False
+            for overlay in (self.subtitle_item, self.blur_overlay, self.mask_overlay,
+                            getattr(self, "logo_overlay", None), self.text_overlay):
+                self._parent_qt_overlay(overlay)
+            self._sync_preview_stack()
+            self._restore_subtitle_overlay()
+            self.qt_video_surface.show()
+        return self.qt_video_surface
+
+    def _parent_qt_overlay(self, overlay):
+        if self.qt_video_surface is not None and overlay is not None:
+            overlay.setParent(self, Qt.Widget)
+            if hasattr(overlay, "_suspended"):
+                overlay._suspended = False
 
     def _update_preview_clip_mask(self):
         """Clip native MPV content to the rounded preview frame on Windows."""
@@ -2239,6 +2283,7 @@ class MpvVideoView(QWidget):
         """Update every ordinary text layer visible above the MPV surface."""
         if self.text_overlay is None:
             self.text_overlay = _TextLayerOverlayWindow()
+            self._parent_qt_overlay(self.text_overlay)
             self._text_overlay = self.text_overlay
             self.text_overlay.attach_to_view(self)
             self.text_overlay.layerSelected.connect(self.textLayerSelected.emit)
@@ -2326,7 +2371,7 @@ class MpvVideoView(QWidget):
         try:
             if event.type() == QEvent.Hide and watched in (getattr(self, "_applied_overlay_stack", None) or ()):
                 self._applied_overlay_stack = None
-            if watched is self.window():
+            if watched is self.window() and self.qt_video_surface is None:
                 event_type = event.type()
                 if event_type == QEvent.WindowActivate:
                     self._applied_overlay_stack = None
@@ -2845,6 +2890,7 @@ class MpvVideoView(QWidget):
                 on_region_changed=_on_logo_region_changed,
                 on_edit_finished=self.logoEditFinished.emit,
             )
+            self._parent_qt_overlay(self.logo_overlay)
             self.logo_overlay.logoDeleted.connect(self.logoDeleted.emit)
         self.logo_overlay.set_pixmap(path)
         self.logo_overlay.add_logo(x, y, w, h)

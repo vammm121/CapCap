@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -108,6 +109,32 @@ class TestAutoFitAudio(unittest.TestCase):
         self.assertEqual(len(pcm), 5 * sr)
         np.testing.assert_allclose(pcm[int(1.5 * sr):int(1.51 * sr)], 0.0, atol=1e-4)
         np.testing.assert_allclose(pcm[int(4.5 * sr):int(4.51 * sr)], 0.5, atol=1e-4)
+
+    def test_export_all_muted_writes_silence_in_selected_format(self):
+        self.gui._is_audio_track_muted.return_value = True
+        self.gui._tts_audio_track_state.return_value = {"volume": 100.0, "muted": True}
+        output = PreviewController(self.gui)._regenerate_mixed_audio_with_current_volumes("economy")
+        pcm, rate = sf.read(output, always_2d=True)
+        self.assertEqual(rate, 16000)
+        self.assertEqual(pcm.shape, (5 * rate, 1))
+        self.assertFalse(np.any(pcm))
+
+    def test_cleaner_stereo_export_uses_separated_background(self):
+        stem = self.folder / "no_vocals.wav"
+        sf.write(stem, np.full(3 * self.sr, 0.08), self.sr, subtype="FLOAT")
+        self.gui.get_audio_handling_mode.return_value = "clean"
+        self.gui.current_project_state = SimpleNamespace(artifacts={"no_vocals": str(stem)})
+        self.gui.video_path_edit.text.return_value = str(self.original)
+        controller = PreviewController(self.gui)
+
+        output = controller._regenerate_mixed_audio_with_current_volumes("high")
+
+        pcm, rate = sf.read(output, always_2d=True)
+        self.assertEqual(rate, 48000)
+        self.assertEqual(pcm.shape[1], 2)
+        np.testing.assert_allclose(pcm[rate:rate + 480], 0.08, atol=1e-4)
+        np.testing.assert_allclose(pcm[int(4.5 * rate):int(4.51 * rate)], 0.38, atol=1e-4)
+        self.gui._resolve_preview_original_audio_path.assert_not_called()
 
 
 if __name__ == "__main__":

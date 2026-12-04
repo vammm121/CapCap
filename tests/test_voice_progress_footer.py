@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 for directory in (ROOT, ROOT / "app", ROOT / "ui"):
     sys.path.insert(0, str(directory))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtWidgets import QApplication, QLabel, QProgressBar
+from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QWidget
 from ui.main_window import VideoTranslatorGUI
 from ui.i18n import get_language, set_language
 
@@ -27,6 +27,20 @@ class CountingLabel(QLabel):
 
 
 class TestVoiceProgressFooter(unittest.TestCase):
+    def test_pipeline_dialog_can_show_and_hide_with_compatible_preview(self):
+        from ui.widgets.progress_dialog import PipelineProgressDialog
+        from ui.widgets.video_view import VideoView
+
+        parent = QWidget()
+        parent.video_view = VideoView(parent)
+        dialog = PipelineProgressDialog(parent)
+        try:
+            dialog._set_preview_overlays_suppressed(True)
+            dialog._set_preview_overlays_suppressed(False)
+        finally:
+            dialog.deleteLater()
+            parent.deleteLater()
+
     def test_repeated_omnivoice_notices_keep_footer_count_without_redrawing(self):
         language = get_language()
         set_language("vi")

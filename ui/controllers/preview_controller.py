@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from audio_output import FORMATS, normalize_audio_quality
+from audio_output import FORMATS, normalize_audio_quality, resolve_clean_background
 from runtime_paths import bin_path
 from services.gui_project_bridge import uses_original_subtitles
 from worker_adapters import ExactFramePreviewWorker, FinalExportWorker, PreviewMuxWorker, QuickPreviewWorker
@@ -714,6 +714,22 @@ class PreviewController:
         getter = getattr(self.gui, "get_export_audio_quality", None)
         return normalize_audio_quality(getter() if getter is not None else None)
 
+    def _uses_clean_background(self):
+        getter = getattr(self.gui, "get_audio_handling_mode", None)
+        return getter is not None and getter() == "clean"
+
+    def _clean_background_ready(self, mode, video_path):
+        if (mode not in {"voice", "both"} or not self._uses_clean_background()
+                or self.gui.using_existing_audio_source() or self.gui._is_audio_track_muted("A1 Audio")
+                or self.gui._get_audio_track_volume("A1 Audio") <= 0):
+            return True
+        if resolve_clean_background(getattr(self.gui, "current_project_state", None)) or not self._video_has_audio_stream(video_path):
+            return True
+        QMessageBox.warning(self.gui, t("Cleaner voice"), t(
+            "Cleaner voice needs a separated background. Click Prepare Cleaner Audio in the Media tab before exporting."
+        ))
+        return False
+
     def _confirm_export_summary(self, *, video_path: str, output_path: str, mode: str, audio_path: str):
         output_quality = self.gui.get_output_quality_key()
         output_fps = self.gui.get_output_fps_key()
@@ -733,21 +749,22 @@ class PreviewController:
         canvas_label = self.gui.get_output_scale_mode_key().capitalize()
         focus_x, focus_y = self.gui.get_output_fill_focus()
         mode_key = str(mode or "").strip().lower()
-        a1_volume = int(self.gui.audio_a1_volume_slider.value()) if hasattr(self.gui, "audio_a1_volume_slider") else 100
-        a2_volume = int(self.gui.audio_a2_volume_slider.value()) if hasattr(self.gui, "audio_a2_volume_slider") else 100
-        has_original_audio = self._video_has_audio_stream(video_path)
+        audio_quality = self._export_audio_quality()
         if mode_key == "subtitle":
-            audio_mode = "Original" if has_original_audio and a1_volume > 0 else "No Audio"
-        elif mode_key == "voice":
-            audio_mode = "Dubbed" if audio_path and a2_volume > 0 else "No Audio"
-        elif a1_volume <= 0 and a2_volume <= 0:
-            audio_mode = "No Audio"
-        elif a1_volume <= 0:
-            audio_mode = "Dubbed"
-        elif a2_volume <= 0:
-            audio_mode = "Original"
+            original_on = (
+                self._video_has_audio_stream(video_path)
+                and not self.gui._is_audio_track_muted("A1 Audio")
+                and self.gui._get_audio_track_volume("A1 Audio") > 0
+            )
+            audio_labels = [t("Original")] if original_on else []
+        elif self.gui.using_existing_audio_source() and audio_path:
+            audio_labels = [t("Existing audio")]
         else:
-            audio_mode = "Original + Dubbed"
+            tracks = self._timeline_audio_tracks(audio_quality)
+            audio_labels = list(dict.fromkeys(t(track["label"]) for track in self._active_export_audio_tracks(tracks)))
+            if not tracks and audio_path:
+                audio_labels = [t("Existing audio")]
+        audio_mode = " + ".join(audio_labels) or t("No Audio")
 
         language_code = str(self.gui.get_target_language_code() if hasattr(self.gui, "get_target_language_code") else "").lower()
         language_label = t({"vi": "Vietnamese", "en": "English"}.get(language_code, language_code.upper() or "Output language"))
@@ -785,19 +802,19 @@ class PreviewController:
             "",
             t("AUDIO & LANGUAGE"),
             f"{t('Language')}: {language_label}",
-            f"{t('Audio Mode')}: {t(audio_mode)}",
+            f"{t('Audio Mode')}: {audio_mode}",
             f"{t('Export Audio Quality')}: " + t({
                 "high": "High (48 kHz, stereo)",
                 "standard": "Standard (48 kHz, stereo)",
                 "economy": "Economy (16 kHz, mono)",
-            }[self._export_audio_quality()]),
+            }[audio_quality]) + f" - AAC {FORMATS[audio_quality][2].removesuffix('k')} kb/s",
         ]
-        if mode_key in {"voice", "both"} and audio_mode != "No Audio":
+        if mode_key in {"voice", "both"} and audio_labels:
             processing = str(self.gui.get_audio_handling_mode() if hasattr(self.gui, "get_audio_handling_mode") else "").strip().lower()
             processing_label = {"fast": "Fast", "clean": "Cleaner"}.get(processing, processing.capitalize() or "Standard")
-            summary_lines.append(f"{t('Audio Processing')}: {t(processing_label)}")
-        if mode_key in {"voice", "both"} and "Dubbed" in audio_mode:
-            summary_lines.append(f"{t('Voice')}: {self._export_voice_summary()}")
+            summary_lines.append(f"{t('Transcription Audio Processing')}: {t(processing_label)}")
+        if mode_key in {"voice", "both"} and t("Dubbed") in audio_labels:
+            summary_lines.append(f"{t('Selected voice')}: {self._export_voice_summary()}")
         summary_lines.extend([
             "",
             t("CONTENT"),
@@ -817,13 +834,7 @@ class PreviewController:
         """
         return True
     
-    def _regenerate_mixed_audio_with_current_volumes(self, audio_quality=None) -> str:
-        """Render the active timeline audio tracks into one export sidecar.
-
-        A1 Original, TS1 TTS, and A2 Music are independent timeline tracks;
-        their track metadata (volume/mute/solo) is the source of truth.  The
-        resulting WAV replaces the source video's audio during export.
-        """
+    def _timeline_audio_tracks(self, audio_quality=None):
         # Resolve the standalone TTS artifact through the same project-aware
         # path resolver used by preview.  This also restores voice audio when
         # a project was reopened and only its persisted artifact is present.
@@ -837,26 +848,22 @@ class PreviewController:
             print(f"[Export] Voice file not found at: {voice_path}")
             voice_path = ""
 
-        # A legacy "finished audio" source is still accepted for old project
-        # files, but the new UI creates independent timeline tracks instead.
-        if self.gui.using_existing_audio_source():
-            existing = self.gui.resolve_selected_audio_path()
-            if existing and os.path.exists(existing):
-                return existing
-
         tracks = []
         warps = list(getattr(self.gui, "video_time_warps", []) or [])
         original_volume = float(self.gui._get_audio_track_volume("A1 Audio"))
         original_muted = bool(self.gui._is_audio_track_muted("A1 Audio"))
-        original_path = self.gui._resolve_preview_original_audio_path()
-        rate, channels, _ = FORMATS.get(audio_quality, FORMATS["economy"])
-        if channels == 2:
+        cleaner = self._uses_clean_background()
+        original_path = (resolve_clean_background(getattr(self.gui, "current_project_state", None))
+                         if cleaner else self.gui._resolve_preview_original_audio_path())
+        _, channels, _ = FORMATS.get(audio_quality, FORMATS["economy"])
+        if channels == 2 and not cleaner:
             source_video = self.gui.video_path_edit.text().strip()
             if os.path.isfile(source_video) and self._video_has_audio_stream(source_video):
                 original_path = source_video
         if original_path and os.path.exists(original_path):
             tracks.append({
                 "path": original_path,
+                "label": "Background without original voice" if cleaner else "Original",
                 "start": 0.0,
                 "end": self.gui._audio_total_duration_ms() / 1000.0,
                 "volume": original_volume,
@@ -868,25 +875,48 @@ class PreviewController:
         if voice_path:
             tracks.append({
                 "path": voice_path,
+                "label": "Dubbed",
                 "start": 0.0,
                 "end": self.gui._audio_total_duration_ms() / 1000.0,
                 "volume": float(tts_state.get("volume", 100.0)),
                 "muted": bool(tts_state.get("muted", False)),
             })
 
-        tracks.extend(self.gui._music_audio_tracks())
-        active_tracks = [item for item in tracks if not item.get("muted") and float(item.get("volume", 0.0)) > 0.0]
-        if not active_tracks:
-            print("[Export] No active audio tracks selected.")
+        tracks.extend(dict(item, label="Music") for item in self.gui._music_audio_tracks())
+        return tracks
+
+    @staticmethod
+    def _active_export_audio_tracks(tracks):
+        return [
+            track for track in tracks
+            if not track.get("muted") and float(track.get("volume", 100.0)) > 0.0
+            and os.path.isfile(track.get("path") or "")
+        ]
+
+    def _regenerate_mixed_audio_with_current_volumes(self, audio_quality=None) -> str:
+        """Render the active timeline audio tracks into one export sidecar."""
+        # A legacy "finished audio" source is still accepted for old project
+        # files, but the new UI creates independent timeline tracks instead.
+        if self.gui.using_existing_audio_source():
+            existing = self.gui.resolve_selected_audio_path()
+            if existing and os.path.exists(existing):
+                return existing
+
+        tracks = self._timeline_audio_tracks(audio_quality)
+        if not tracks:
             return ""
+        active_tracks = self._active_export_audio_tracks(tracks)
+        if not active_tracks and not audio_quality:
+            return ""
+        rate, channels, _ = FORMATS.get(audio_quality, FORMATS["economy"])
 
         # Avoid a needless re-encode when a single source is already at unity
         # gain. Otherwise generate one deterministic mixed WAV from all tracks.
-        if len(active_tracks) == 1 and not warps:
+        if len(active_tracks) == 1 and not getattr(self.gui, "video_time_warps", []):
             item = active_tracks[0]
             if (abs(float(item.get("volume", 100.0)) - 100.0) < 0.001 and not item.get("loop")
                     and not item.get("start") and not item.get("source_start")
-                    and item["path"] in (original_path, voice_path)):
+                    and item["label"] != "Music"):
                 print(f"[Export] Single active audio track: {item.get('path')}")
                 return str(item.get("path", ""))
 
@@ -917,12 +947,13 @@ class PreviewController:
             if audio_quality and os.path.isfile(output_path) and os.path.getsize(output_path) > 44:
                 return output_path
             mix_audio_tracks(
-                tracks=tracks,
+                tracks=active_tracks,
                 output_wav_path=output_path,
                 total_duration_ms=duration_ms,
                 sample_rate=rate,
                 channels=channels,
                 prevent_clipping=bool(audio_quality),
+                allow_silence=bool(audio_quality and not active_tracks),
             )
             print(f"[Export] Mixed timeline audio created: {output_path}")
             return output_path
@@ -1060,7 +1091,9 @@ class PreviewController:
         if str(mode or "").strip().lower() != "subtitle":
             return 0.0
         try:
-            percent = int(self.gui.audio_a1_volume_slider.value())
+            percent = float(self.gui._get_audio_track_volume("A1 Audio"))
+            if percent <= 0 or self.gui._is_audio_track_muted("A1 Audio"):
+                return -120.0
             return float(self.gui._percent_to_db(percent))
         except Exception:
             return 0.0
@@ -1072,6 +1105,8 @@ class PreviewController:
             return
 
         mode = self._effective_render_mode_without_tts(self.gui.get_output_mode_key())
+        if not self._clean_background_ready(mode, video_path):
+            return
         audio_quality = self._export_audio_quality()
         presentation = getattr(self.gui, "subtitle_presentation_controller", None)
         if presentation is not None:
@@ -1089,7 +1124,7 @@ class PreviewController:
         chosen_audio = ""
         if mode in ("voice", "both"):
             chosen_audio = self._regenerate_mixed_audio_with_current_volumes(audio_quality)
-            if not chosen_audio:
+            if not chosen_audio and not self._uses_clean_background():
                 # Fallback to cached audio if regeneration failed
                 chosen_audio = self.gui.resolve_selected_audio_path()
         else:
@@ -1227,6 +1262,8 @@ class PreviewController:
             return
 
         mode = self._effective_render_mode_without_tts(self.gui.get_output_mode_key())
+        if not self._clean_background_ready(mode, video_path):
+            return
         audio_quality = self._export_audio_quality()
         original_audio_gain_db = self._original_audio_gain_db_for_render(mode)
         default_dir = self.gui.final_output_folder_edit.text().strip() or os.path.join(self.gui.workspace_root, "output")
@@ -1243,7 +1280,7 @@ class PreviewController:
         chosen_audio = ""
         if mode in ("voice", "both"):
             chosen_audio = self._regenerate_mixed_audio_with_current_volumes(audio_quality)
-            if not chosen_audio:
+            if not chosen_audio and not self._uses_clean_background():
                 chosen_audio = self.gui.resolve_selected_audio_path()
         else:
             chosen_audio = self.gui.resolve_selected_audio_path()

@@ -64,6 +64,19 @@ class SpeakerDiarizationService:
         return None
 
     @classmethod
+    def missing_resource(cls) -> str:
+        if not cls.has_model():
+            return "Nemotron model is missing or incomplete."
+        devices = ["cpu"]
+        if os.getenv("CAPCAP_DEVICE", "cuda").strip().lower() != "cpu" and cls._cuda_directory():
+            devices.append("cuda")
+        for device in devices:
+            directory = cls._executable(device).parent
+            if all((directory / name).is_file() for name in RUNTIME_FILES):
+                return ""
+        return "Nemotron runtime is missing or incomplete."
+
+    @classmethod
     def cache_key(cls) -> str:
         values = ["nemotron-3", PRESET, os.getenv("CAPCAP_DEVICE", "cuda").lower(), str(cls._cuda_directory())]
         for path in (cls.model_path(), cls._executable("cpu"), cls._executable("cuda")):

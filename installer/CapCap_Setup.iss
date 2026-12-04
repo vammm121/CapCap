@@ -102,7 +102,6 @@ begin
   Result := CheckCapCapProcesses;
 end;
 
-// The bundled NeMo runtime is built with the VS 2022 14.43 toolset.
 function IsVCRedistSufficient: Boolean;
 var
   Installed: Cardinal;

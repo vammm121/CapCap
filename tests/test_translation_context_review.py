@@ -80,6 +80,17 @@ class TestTranslationPromptDialogContextOption(unittest.TestCase):
             dialog.deleteLater()
             parent.deleteLater()
 
+    def test_saved_speaker_labels_are_available_without_context_analysis(self):
+        from PySide6.QtWidgets import QWidget
+
+        parent = QWidget()
+        parent.current_segments = [{"text": "Hello", "metadata": {"speaker": "SPEAKER_00"}}]
+        dialog = TranslationPromptDialog(parent, src_lang="en", target_lang="vi")
+        self.assertTrue(dialog.use_context_cb.isEnabled())
+        self.assertTrue(dialog.use_context_cb.isChecked())
+        dialog.deleteLater()
+        parent.deleteLater()
+
 
 
 class TestDialogueContextReviewDialog(unittest.TestCase):

@@ -30,30 +30,17 @@ from ui.controllers.subtitle_controller import SubtitleController
 APP = QApplication.instance() or QApplication([])
 
 
-@pytest.mark.parametrize(("speakers", "context"), [(True, False), (False, True), (True, True)])
-def test_analysis_worker_runs_only_selected_tasks_in_order(tmp_path, speakers, context):
-    cues = [{"start": 1, "end": 2, "text": "Hello"}]
-    audio = tmp_path / "audio.wav"
-    audio.touch()
-    turns = [{"start": 1, "end": 2, "speaker": "SPEAKER_00"}]
-    events, results = [], []
-
-    def diarize(*args):
-        events.append("speakers")
-        return turns
-
-    def analyze(rows, *args):
-        events.append("context")
-        assert bool(rows[0].get("speaker")) == speakers
-        return {"profiles": {}, "context": "A university conversation."}
-
-    worker = CharacterAnalysisWorker(cues, "", str(audio), speakers, context, "en", "vi", "", None)
+@pytest.mark.parametrize("speaker", ["SPEAKER_00", ""])
+def test_analysis_worker_uses_saved_transcript_labels(speaker):
+    cues = [{"start": 1, "end": 2, "text": "Hello", "speaker": speaker}]
+    worker = CharacterAnalysisWorker(cues, "en", "vi", "browser_ai", None)
+    results = []
     worker.completed.connect(lambda *values: results.append(values))
-    with patch("services.speaker_diarization_service.SpeakerDiarizationService.diarize", side_effect=diarize), \
-         patch("ui.controllers.character_controller.analyze_characters", side_effect=analyze):
+    with patch("ui.controllers.character_controller.analyze_characters", return_value={"context": "Campus"}) as analyze:
         worker.run()
-    assert events == (["speakers"] if speakers else []) + (["context"] if context else [])
-    assert results[0][2] == ""
+    analyze.assert_called_once()
+    assert analyze.call_args.args[:4] == (cues, "en", "vi", "browser_ai")
+    assert results == [({"context": "Campus"}, cues, "")]
 
 
 def test_manual_context_is_preserved_when_workflow_runs_again(tmp_path):
@@ -167,7 +154,7 @@ def test_character_list_counts_include_all_and_unassigned_dialogue(tmp_path):
 def test_analysis_choices_survive_busy_and_ocr_availability_refresh(tmp_path):
     gui, controller, dialog = editor_for(tmp_path)
     dialog.reject()
-    gui.get_transcription_engine = lambda: "whisper"
+    gui.get_transcription_engine = lambda: "assemblyai"
     panel = controller.build_panel()
     gui.speaker_diarization_cb.setChecked(True)
     gui.character_context_cb.setChecked(True)
@@ -184,12 +171,15 @@ def test_analysis_choices_survive_busy_and_ocr_availability_refresh(tmp_path):
     assert saved.settings["character_analysis_options"] == {"speakers": True, "context": True}
     gui.get_transcription_engine = lambda: "whisper"
     controller.refresh()
-    assert gui.speaker_diarization_cb.isEnabled()
+    assert not gui.speaker_diarization_cb.isEnabled()
     assert gui.speaker_diarization_cb.isChecked()
     from ui.utils.performance_config import restore
     restore(gui, {"controls": {"speaker_diarization_cb": False, "character_context_cb": False}}, refresh=False)
     assert gui.speaker_diarization_cb.isChecked()
     assert gui.character_context_cb.isChecked()
+    gui.get_transcription_engine = lambda: "assemblyai"
+    controller.refresh()
+    assert gui.speaker_diarization_cb.isEnabled()
     panel.deleteLater()
     gui.deleteLater()
 
@@ -264,13 +254,13 @@ def test_context_actions_require_transcript_even_for_speaker_detection(tmp_path)
     assert not controller.run_button.isEnabled()
     assert not controller.open_button.isEnabled()
     assert not controller.prerequisite_hint.isHidden()
-    assert gui.speaker_diarization_cb.isEnabled()
+    assert not gui.speaker_diarization_cb.isEnabled()
     assert gui.character_context_cb.isEnabled()
-    gui.speaker_diarization_cb.setChecked(True)
+    gui.character_context_cb.setChecked(True)
     assert not controller.run_button.isEnabled()
     with patch.object(QMessageBox, "information") as notice, \
          patch("ui.controllers.character_controller.CharacterAnalysisWorker") as worker:
-        controller.run(speakers=True, context=False)
+        controller.show_speaker_detection_help()
         worker.assert_not_called()
         notice.assert_called_once()
     with patch.object(QMessageBox, "information") as notice:
@@ -352,8 +342,8 @@ def test_completion_closes_progress_without_canceling_saved_analysis(tmp_path):
     gui.character_analysis_thread = worker
     controller.dialog = QProgressDialog(gui)
     controller.dialog.canceled.connect(controller.cancel)
-    controller.finished(controller.root(), False, worker,
-                        {"workspace": {"profiles": {}, "context": "Saved AI result"}, "turns": []},
+    controller.finished(controller.root(), worker,
+                        {"profiles": {}, "context": "Saved AI result"},
                         deepcopy(gui.current_segments), "")
     worker.requestInterruption.assert_not_called()
     assert controller.workspace()["context"] == "Saved AI result"

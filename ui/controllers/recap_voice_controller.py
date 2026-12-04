@@ -93,7 +93,7 @@ class RecapVoiceController(QObject):
                 combo.clear()
                 combo.addItem(t("All"), "all")
                 for label, value in available_voice_engines("vi", catalog):
-                    if value != "omnivoice" or not is_remote_profile():
+                    if value not in {"omnivoice", "omnivoice_api"} or not is_remote_profile():
                         combo.addItem(t(label), value)
                 combo.setCurrentIndex(max(0, combo.findData(selected)))
         key = (engine, gender)
@@ -102,7 +102,7 @@ class RecapVoiceController(QObject):
             if engine == "piper":
                 entries.extend(self.gui._voice_display_entries(target_language="vi", engine="edge", gender=gender))
             self._options[key] = {value: label for label, value in entries if value not in self._restricted
-                                  and (not value.startswith("omnivoice:") or not is_remote_profile())}
+                                  and (not value.startswith(("omnivoice:", "omnivoice_api:")) or not is_remote_profile())}
         return self._options[key]
 
     def _voice(self, draft, options):

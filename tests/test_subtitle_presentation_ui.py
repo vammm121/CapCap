@@ -1021,29 +1021,32 @@ class SubtitlePresentationUiTests(unittest.TestCase):
         self.assertFalse(gui.video_view.subtitle_item._editable)
         self.assertEqual(controller.cfg["styles"], before)
 
-    def test_qt_graphics_overlay_exposes_drag_signals_and_commits_normalized_position(self):
-        from PySide6.QtCore import Qt, QPointF
-        from PySide6.QtTest import QSignalSpy
-        from types import SimpleNamespace
+    def test_compatible_subtitle_overlay_commits_normalized_position_after_drag(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QSignalSpy, QTest
         from ui.widgets.video_view import VideoView
         view = VideoView()
         view.resize(640, 360)
+        view.show()
         item = view.subtitle_item
+        item.set_text("A subtitle")
+        view.reposition_subtitle()
         item.set_editable(True)
         started = QSignalSpy(view.subtitleDragStarted)
         finished = QSignalSpy(view.subtitlePositionChanged)
-        def event(point):
-            return SimpleNamespace(button=lambda: Qt.LeftButton, scenePos=lambda: point, accept=lambda: None, ignore=lambda: None)
         try:
-            item.mousePressEvent(event(QPointF(100, 100)))
-            item.mouseMoveEvent(event(QPointF(180, 150)))
-            item.mouseReleaseEvent(event(QPointF(180, 150)))
+            start = item.rect().center()
+            end = start + QPoint(80, -40)
+            QTest.mousePress(item, Qt.LeftButton, pos=start)
+            QTest.mouseMove(item, end)
+            QTest.mouseRelease(item, Qt.LeftButton, pos=end)
             self.assertEqual(started.count(), 1)
             self.assertEqual(finished.count(), 1)
             self.assertTrue(item.custom_position_enabled)
             self.assertTrue(0 <= item.custom_x_percent <= 100)
             self.assertTrue(0 <= item.custom_y_percent <= 100)
         finally:
+            view.close()
             view.deleteLater()
 
     def test_native_bilingual_drag_reloads_ass_only_at_drag_boundaries(self):

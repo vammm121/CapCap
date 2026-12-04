@@ -58,6 +58,12 @@ class _BootstrapMediaBackend:
     def clear_blur_region(self):
         return None
 
+    def set_mask_region(self, mask_region=None):
+        return None
+
+    def clear_mask_region(self):
+        return None
+
     def set_volume(self, percent):
         return None
 

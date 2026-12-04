@@ -283,10 +283,10 @@ class PipelineProgressDialog(QDialog):
             blur_overlay = getattr(video_view, "blur_overlay", None)
             mask_overlay = getattr(video_view, "mask_overlay", None)
             logo_overlay = getattr(video_view, "logo_overlay", None)
-            if subtitle is not None:
-                subtitle.set_suppressed(suppressed)
-            if text_overlay is not None:
-                text_overlay.set_suppressed(suppressed)
+            for overlay in (subtitle, text_overlay):
+                set_suppressed = getattr(overlay, "set_suppressed", None)
+                if callable(set_suppressed):
+                    set_suppressed(suppressed)
             if blur_overlay is not None and hasattr(blur_overlay, "hide"):
                 if suppressed:
                     blur_overlay.hide()

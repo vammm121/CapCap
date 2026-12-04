@@ -79,6 +79,20 @@ def _manage_child_processes() -> bool:
     return True
 
 
+def _exit_editor(exit_code: int) -> None:
+    if os.name == "nt" and _PROCESS_JOB_HANDLE is not None:
+        import ctypes
+        from ctypes import wintypes
+
+        # DLL shutdown can deadlock if a native Qt worker is still active.
+        # Windows closes the job handle at exit and stops any remaining children.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateProcess(kernel32.GetCurrentProcess(), exit_code)
+    os._exit(exit_code)
+
+
 def _acquire_single_instance() -> bool:
     """Allow only one GUI process (worker-server children are exempt)."""
     global _SINGLE_INSTANCE_HANDLE
@@ -312,6 +326,12 @@ if __name__ == "__main__":
     os.chdir(app_root)
     runtime_logs = _capture_runtime_output()
     app = QApplication(sys.argv)
+    from PySide6.QtCore import QSettings
+    from utils.settings_utils import restore_assemblyai_key, restore_omnivoice_studio_url
+
+    settings = QSettings("CapCap", "VideoTranslatorGUI")
+    restore_assemblyai_key(settings)
+    restore_omnivoice_studio_url(settings)
     app.setQuitOnLastWindowClosed(True)
     apply_application_dark_theme(app)
 
@@ -338,4 +358,4 @@ if __name__ == "__main__":
 
     window = launch_editor_for_video(video_path, runtime_logs)
     exit_code = app.exec()
-    os._exit(exit_code)
+    _exit_editor(exit_code)

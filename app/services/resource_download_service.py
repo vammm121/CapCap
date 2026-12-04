@@ -16,7 +16,6 @@ from pathlib import Path
 import requests
 
 from runtime_paths import app_path, bin_path, bundle_root, join_root, models_path, subprocess_hidden_kwargs, subprocess_text_kwargs
-from .speaker_diarization_service import MODEL_DIR, MODEL_NAME, MODEL_REPO, MODEL_SHA256, MODEL_URL, SpeakerDiarizationService
 try:
     from services.model_utils import matches_whisper_model_dir
 except ModuleNotFoundError:
@@ -75,7 +74,6 @@ class ResourceDownloadService:
         "sensevoice:model",
         "ocr:engine",
         "cuda:whisper",
-        "diarization:model",
         "voice:pack",
         "voice:pack-en",
         "voice:vieneu",
@@ -602,7 +600,7 @@ class ResourceDownloadService:
     def validate_piper_voice_runtime(self, voice_id: str) -> list[tuple[str, str]]:
         """Check the chosen local Piper voice before a default Both run."""
         voice_id = str(voice_id or "").strip()
-        if not voice_id or voice_id.startswith(("edge:", "f5:", "vieneu:", "vieneu_clone:", "capcut:", "elevenlabs:", "omnivoice:")):
+        if not voice_id or voice_id.startswith(("edge:", "f5:", "vieneu:", "vieneu_clone:", "capcut:", "elevenlabs:", "omnivoice:", "omnivoice_api:")):
             return []
         issues: list[tuple[str, str]] = []
         entry = self._find_voice_entry(voice_id)
@@ -843,18 +841,6 @@ class ResourceDownloadService:
                     "remains bundled with the application."
                 ),
             },
-            {
-                "id": "diarization:model",
-                "name": "Nemotron-3 Speaker Diarization",
-                "kind": "diarization",
-                "status": "installed" if self.is_resource_installed("diarization:model") else "missing",
-                "target_dir": str(SpeakerDiarizationService.model_path().parent),
-                "open_url": MODEL_REPO,
-                "download_url": MODEL_URL,
-                "expected_filename": MODEL_NAME,
-                "auto_download_supported": True,
-                "description": "Bundled model for automatic offline speaker detection.",
-            },
         ]
 
         vietnamese_entries = self._piper_voice_entries("vi")
@@ -937,8 +923,6 @@ class ResourceDownloadService:
         if resource_id == "sensevoice:model":
             model_dir = self._sensevoice_model_dir()
             return all(os.path.isfile(os.path.join(model_dir, name)) for name in ("model.int8.onnx", "tokens.txt"))
-        if resource_id == "diarization:model":
-            return SpeakerDiarizationService.has_model()
         if resource_id.startswith("whisper:"):
             model_name = resource_id.split(":", 1)[1].strip().lower()
             return self._is_whisper_installed(model_name)
@@ -1439,15 +1423,6 @@ class ResourceDownloadService:
                 raise RuntimeError("RapidOCR download completed but one or more model files are missing.")
             if progress_cb:
                 progress_cb(100, "RapidOCR models are ready.")
-            return
-
-        if resource_id == "diarization:model":
-            self._download_file(
-                MODEL_URL, join_root("models", MODEL_DIR, MODEL_NAME), progress_cb,
-                "Downloading Nemotron-3 speaker model...", sha256=MODEL_SHA256,
-            )
-            if progress_cb:
-                progress_cb(100, "Nemotron-3 speaker model is ready.")
             return
 
         if resource_id == "cuda:whisper":

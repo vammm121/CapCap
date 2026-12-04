@@ -41,6 +41,7 @@ class WorkflowRuntime:
         elevenlabs_model_id: str | None = None,
         asr_options: dict | None = None,
         subtitle_presentation: dict | None = None,
+        transcript_only: bool = False,
     ) -> str:
         if step_callback: step_callback("prepare")
         prepare_kwargs = dict(
@@ -66,6 +67,8 @@ class WorkflowRuntime:
         )
         if elevenlabs_model_id:
             prepare_kwargs["elevenlabs_model_id"] = elevenlabs_model_id
+        if transcript_only:
+            prepare_kwargs["transcript_only"] = True
         return self.prepare_workflow.run(video_path, **prepare_kwargs)
 
     def run_voice(
@@ -127,7 +130,7 @@ class WorkflowRuntime:
         if uses_elevenlabs:
             run_kwargs["elevenlabs_model_id"] = elevenlabs_model_id
             run_kwargs["target_language"] = target_language
-        if any(name.startswith("omnivoice:") for name in voice_names):
+        if any(name.startswith(("omnivoice:", "omnivoice_api:")) for name in voice_names):
             run_kwargs["target_language"] = target_language
         return self.voice_workflow.run(**run_kwargs)
 

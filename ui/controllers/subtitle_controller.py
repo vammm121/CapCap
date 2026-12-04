@@ -166,11 +166,7 @@ class TranslationPromptDialog(QDialog):
 
         layout.addWidget(self.preset_combo)
 
-        state = getattr(self.parent(), "current_project_state", None)
-        root = str(getattr(state, "project_root", "") or "")
         self.use_context_cb = QCheckBox(t("Use saved characters & context"))
-        self.use_context_cb.setEnabled(bool(ProjectService.load_dialogue_context(root)))
-        self.use_context_cb.setChecked(self.use_context_cb.isEnabled())
         layout.addWidget(self.use_context_cb)
         self.character_status = QLabel()
         self.character_status.setWordWrap(True)
@@ -179,6 +175,7 @@ class TranslationPromptDialog(QDialog):
         self.open_characters_btn.clicked.connect(self._open_characters)
         layout.addWidget(self.open_characters_btn)
         self._refresh_character_context()
+        self.use_context_cb.setChecked(self.use_context_cb.isEnabled())
 
         # Prompt editor
         self.prompt_box_label = QLabel(t("System Prompt (Editable):"))
@@ -220,11 +217,17 @@ class TranslationPromptDialog(QDialog):
         parent = self.parent()
         state = getattr(parent, "current_project_state", None)
         root = str(getattr(state, "project_root", "") or "")
-        available = bool(ProjectService.load_dialogue_context(root))
+        has_context = bool(ProjectService.load_dialogue_context(root))
+        from services.character_workspace import speaker_of
+        has_speakers = any(speaker_of(cue) for cue in getattr(parent, "current_segments", None) or [])
+        available = has_context or has_speakers
         self.use_context_cb.setEnabled(available)
         if not available:
             self.use_context_cb.setChecked(False)
-        self.character_status.setText(t("Using saved characters & context") if available else t("No character analysis yet."))
+        status = "Using saved characters & context" if has_context else (
+            "Speaker labels available" if has_speakers else "No character analysis yet."
+        )
+        self.character_status.setText(t(status))
         controller = getattr(parent, "character_controller", None)
         if controller is not None and controller.workspace().get("stale"):
             self.character_status.setText(t("Context & addressing rules need review after speaker changes."))
@@ -769,6 +772,7 @@ class SubtitleController:
         engine_label = {
             "whisper": "Whisper STT",
             "capcut": "CapCut STT",
+            "assemblyai": "AssemblyAI",
             "sensevoice": "SenseVoice STT",
         }.get(engine_name, "Speech Recognition")
         action = "Transcribing"
@@ -853,7 +857,8 @@ class SubtitleController:
             QMessageBox.warning(self.gui, t("Error"), t("Audio source file not found! Please extract audio first."))
             return
 
-        model_path = self.gui.get_whisper_model_path()
+        engine_name = self.gui.get_transcription_engine()
+        model_path = self.gui.get_whisper_model_path() if engine_name != "assemblyai" else ""
         lang = self.gui.get_source_language_code()
 
         self.gui.transcript_text.setText(t("Transcribing... please wait (Loading...)"))
@@ -861,9 +866,13 @@ class SubtitleController:
         self.gui.progress_bar.setValue(40)
         self.gui.update_project_step("transcribe", "running")
 
-        engine_name = self.gui.get_transcription_engine()
+        if engine_name == "assemblyai":
+            self._assemblyai_audio_mode = self.gui.get_audio_handling_mode()
         self._show_transcription_progress(engine_name=engine_name)
-        self.gui.transcription_thread = TranscriptionWorker(audio_src, model_path, lang, engine_name=engine_name)
+        self.gui.transcription_thread = TranscriptionWorker(
+            audio_src, model_path, lang, engine_name=engine_name,
+            speaker_labels=engine_name == "assemblyai" and self.gui.is_speaker_diarization_enabled(),
+        )
         self.gui.transcription_thread.progress.connect(self.on_transcription_progress)
         self.gui.transcription_thread.finished.connect(self.gui.on_transcription_finished)
         self.gui.transcription_thread.start()
@@ -892,6 +901,24 @@ class SubtitleController:
         srt_text = self.gui.format_to_srt(segments)
         self.gui.transcript_text.setText(srt_text)
 
+        worker = getattr(self.gui, "transcription_thread", None)
+        persist_options = {}
+        if worker is not None:
+            signature = ""
+            if worker.engine_name == "assemblyai":
+                signature = self.gui.project_service.build_assemblyai_transcription_signature(
+                    worker.audio_path, source_language=worker.language,
+                    audio_handling_mode=self._assemblyai_audio_mode,
+                    speaker_labels=worker.speaker_labels,
+                )
+                persist_options["speaker_turns"] = worker.speaker_turns
+                self.gui.update_project_step("diarize", (
+                    "done" if worker.speaker_turns else "failed" if worker.speaker_labels else "skipped"
+                ))
+                if worker.speaker_labels and not worker.speaker_turns:
+                    self.gui.log(t("AssemblyAI returned a transcript without speaker labels."))
+            persist_options["transcription_signature"] = signature
+
         video_path = self.gui.video_path_edit.text()
         if video_path:
             file_basename = os.path.splitext(os.path.basename(video_path))[0]
@@ -903,7 +930,7 @@ class SubtitleController:
             generate_srt(segments, out_path)
             self.gui.last_original_srt_path = out_path
             self.gui.processed_artifacts["srt_original"] = out_path
-            self.gui.persist_transcription_project_data(segments, out_path)
+            self.gui.persist_transcription_project_data(segments, out_path, **persist_options)
             seg_count = len(segments)
             self.gui.log(f"[Transcript] Completed: {seg_count} segments generated.")
             QMessageBox.information(
@@ -913,7 +940,7 @@ class SubtitleController:
         else:
             seg_count = len(segments)
             self.gui.log(f"[Transcript] Completed: {seg_count} segments generated.")
-            self.gui.persist_transcription_project_data(segments)
+            self.gui.persist_transcription_project_data(segments, **persist_options)
             QMessageBox.information(
                 self.gui, t("Success"),
                 f"{t('Transcription completed!')} ({seg_count} {t('segments')})"

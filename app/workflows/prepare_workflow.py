@@ -275,20 +275,6 @@ class PrepareWorkflow:
         return provider == "openai"
 
     @staticmethod
-    def _speaker_diarization_signature(audio_path: str, diarization_key: str = "") -> str:
-        try:
-            stat = os.stat(audio_path)
-            source = f"{os.path.abspath(audio_path)}|{stat.st_size}|{stat.st_mtime_ns}|{diarization_key}"
-        except OSError:
-            source = f"{os.path.abspath(audio_path)}|{diarization_key}"
-        return hashlib.sha1(source.encode("utf-8", errors="replace")).hexdigest()
-
-    @staticmethod
-    def _should_run_diarization_parallel(*, is_sensevoice: bool) -> bool:
-        """Keep local ASR and Nemotron from competing for the GPU."""
-        return not is_sensevoice and is_remote_profile()
-
-    @staticmethod
     def _apply_speaker_labels(segments: list[dict], speaker_turns: list[dict]) -> list[dict]:
         """Assign each transcript cue to the speaker with the most overlap."""
         if not speaker_turns:
@@ -343,8 +329,10 @@ class PrepareWorkflow:
         elevenlabs_model_id: str | None = None,
         asr_options: dict | None = None,
         subtitle_presentation: dict | None = None,
+        transcript_only: bool = False,
     ) -> str:
         optimize_subtitles = False
+        skip_translation = skip_translation or transcript_only
 
         def _report_step(step_id, message="", percent=None):
             if not step_callback:
@@ -366,14 +354,15 @@ class PrepareWorkflow:
         workflow_started = time.perf_counter()
         elevenlabs_model_id = str(elevenlabs_model_id or os.getenv("ELEVENLABS_MODEL") or "eleven_turbo_v2_5").strip()
         is_ocr = transcription_engine == "ocr"
-        speaker_diarization = bool(speaker_diarization and not is_ocr)
         is_sensevoice = transcription_engine == "sensevoice"
         is_capcut = transcription_engine == "capcut"
+        is_assemblyai = transcription_engine == "assemblyai"
+        speaker_diarization = bool(speaker_diarization and is_assemblyai)
         # Capture Whisper's options once for this job so configuration changes
         # during chunked transcription cannot mix recognition and merge rules.
         asr_options = (
             None
-            if is_ocr or is_sensevoice or is_capcut
+            if is_ocr or is_sensevoice or is_capcut or is_assemblyai
             else normalize_asr_options(asr_options)
         )
 
@@ -389,7 +378,7 @@ class PrepareWorkflow:
         if use_imported_transcript:
             if not self.project_service.load_segment_artifact(project_state, "transcript_segments"):
                 raise RuntimeError("Imported transcript is unavailable. Import the SRT again or choose Re-transcript.")
-            is_ocr = is_sensevoice = is_capcut = False
+            is_ocr = is_sensevoice = is_capcut = is_assemblyai = False
             speaker_diarization = False
 
         # The GUI runs the same checks before launching the worker.  Repeat
@@ -527,6 +516,7 @@ class PrepareWorkflow:
                     raise RuntimeError(message)
                 segment_models = self.segment_service.transcript_dicts_to_models(raw_segments)
                 project_state.set_setting("ocr_transcription_signature", ocr_signature)
+                project_state.set_setting("transcription_signature", "")
                 project_state.set_setting("transcript_imported", False)
             transcribe_elapsed = time.perf_counter() - transcribe_started
             print(f"Success: Generated {len(segment_models)} segments via OCR.")
@@ -603,7 +593,8 @@ class PrepareWorkflow:
                 )
                 cached_separation_signature = str(project_state.settings.get("separation_signature", "") or "").strip()
                 cached_vocal_path = project_state.artifacts.get("vocals", "")
-                cached_music_path = project_state.artifacts.get("music", "")
+                from audio_output import resolve_clean_background
+                cached_music_path = resolve_clean_background(project_state)
                 if (
                     cached_separation_signature == separation_signature
                     and cached_vocal_path
@@ -655,13 +646,14 @@ class PrepareWorkflow:
                 project_state.set_step_status("separate_audio", "done")
                 project_state.set_artifact("vocals", vocal_path)
                 project_state.set_artifact("music", music_path)
+                project_state.set_artifact("no_vocals", music_path)
                 self.project_service.save_project(project_state)
             else:
                 if mode in ("voice", "both"):
                     print("[Audio Handling] Fast Mode enabled: skipping Demucs and transcribing directly from extracted audio.")
                 else:
                     print("[Audio Handling] Subtitle mode: Demucs is not needed.")
-                print(f"[Audio Handling] Using extracted audio for Whisper: {working_audio_path}")
+                print(f"[Audio Handling] Using extracted audio for transcription: {working_audio_path}")
                 project_state.set_step_status("separate_audio", "skipped")
                 self.project_service.save_project(project_state)
 
@@ -674,99 +666,38 @@ class PrepareWorkflow:
             )
 
             speaker_turns: list[dict] = []
-            diarization_future = None
-            diarization_executor = None
-            diarization_signature = ""
-            diarization_started = 0.0
-            if speaker_diarization:
-                print("\n--- Step 1.75: Detecting speakers (Nemotron-3) ---")
-                if step_callback:
-                    step_callback("diarization")
-                project_state.set_step_status("diarize", "running")
-                self.project_service.save_project(project_state)
-                from services import SpeakerDiarizationService
-                diarization_signature = self._speaker_diarization_signature(
-                    audio_output_path,
-                    SpeakerDiarizationService.cache_key(),
-                )
-                cached_signature = str(project_state.settings.get("speaker_diarization_signature", "") or "")
-                cached_turns_path = project_state.artifacts.get("speaker_diarization", "")
-                if (
-                    cached_signature == diarization_signature
-                    and cached_turns_path
-                    and os.path.exists(cached_turns_path)
-                ):
-                    speaker_turns = self.project_service.load_json_artifact(
-                        project_state, "speaker_diarization", default=[]
-                    ) or []
-                    print(f"[Diarization] Reusing cached speaker turns: {len(speaker_turns)}")
-                    project_state.set_step_status("diarize", "done")
-                    self.project_service.save_project(project_state)
-                else:
-                    diarization_started = time.perf_counter()
-                    use_parallel_diarization = self._should_run_diarization_parallel(
-                        is_sensevoice=is_sensevoice
-                    )
-                    if use_parallel_diarization:
-                        print("[Diarization] Running in parallel with remote ASR.")
-                        diarization_executor = concurrent.futures.ThreadPoolExecutor(
-                            max_workers=1,
-                            thread_name_prefix="speaker-diarization",
-                        )
-                        diarization_future = diarization_executor.submit(
-                            SpeakerDiarizationService().diarize,
-                            audio_output_path,
-                        )
-                    else:
-                        try:
-                            speaker_turns = SpeakerDiarizationService().diarize(audio_output_path)
-                        except RuntimeError:
-                            project_state.set_step_status("diarize", "failed")
-                            self.project_service.save_project(project_state)
-                            raise
-                        self.project_service.save_json_artifact(
-                            project_state,
-                            "speaker_diarization",
-                            os.path.join("analysis", "speaker_diarization.json"),
-                            speaker_turns,
-                        )
-                        project_state.set_setting("speaker_diarization_signature", diarization_signature)
-                        print(
-                            f"[Diarization] Detected {len(speaker_turns)} speaker turn(s) "
-                            f"in {time.perf_counter() - diarization_started:.2f}s"
-                        )
-                        project_state.set_step_status("diarize", "done")
-                        self.project_service.save_project(project_state)
-            else:
-                print("\n[Prepare Workflow] Speaker Diarization: DISABLED (Checkbox is OFF or OCR mode)")
-                project_state.set_step_status("diarize", "skipped")
-                self.project_service.save_project(project_state)
+            project_state.set_step_status("diarize", "running" if speaker_diarization else "skipped")
 
-            engine_name = "CapCut" if is_capcut else ("SenseVoice" if is_sensevoice else "Whisper")
+            engine_name = {"assemblyai": "AssemblyAI", "capcut": "CapCut", "sensevoice": "SenseVoice"}.get(
+                transcription_engine, "Whisper",
+            )
             print(f"\n--- Step 2: Transcribing audio ({engine_name}) ---")
-            if not is_sensevoice and not is_capcut:
+            if engine_name == "Whisper" and not use_imported_transcript:
                 print(f"[Whisper] Requested model: {whisper_model}")
             _report_step("transcription")
             transcribe_started = time.perf_counter()
             project_state.set_step_status("transcribe", "running")
             self.project_service.save_project(project_state)
             transcription_signature_mode = f"{audio_mode_key}|asr-merge-v4|speech-timing-v1"
-            if str(transcription_engine or "whisper").strip().lower() not in {
-                "sensevoice", "capcut", "ocr",
-            }:
-                transcription_signature_mode += (
-                    f"|asr-filter-v{ASR_FILTER_VERSION}|"
-                    f"{json.dumps(asr_options, sort_keys=True, separators=(',', ':'))}"
+            if is_assemblyai:
+                transcription_signature = self.project_service.build_assemblyai_transcription_signature(
+                    working_audio_path, source_language=source_language, audio_handling_mode=audio_mode_key,
+                    speaker_labels=speaker_diarization,
                 )
-            transcription_signature = self.project_service.build_transcription_signature(
-                working_audio_path,
-                whisper_model=whisper_model,
-                source_language=source_language,
-                # Bump the signature when the chunk merge algorithm changes
-                # so a project cannot reuse an aggressively regrouped
-                # transcript. Raw per-chunk ASR cache entries remain valid.
-                audio_handling_mode=transcription_signature_mode,
-            )
+            else:
+                if str(transcription_engine or "whisper").strip().lower() not in {
+                    "sensevoice", "capcut", "ocr",
+                }:
+                    transcription_signature_mode += (
+                        f"|asr-filter-v{ASR_FILTER_VERSION}|"
+                        f"{json.dumps(asr_options, sort_keys=True, separators=(',', ':'))}"
+                    )
+                transcription_signature = self.project_service.build_transcription_signature(
+                    working_audio_path,
+                    whisper_model=whisper_model,
+                    source_language=source_language,
+                    audio_handling_mode=transcription_signature_mode,
+                )
             cached_transcription_signature = str(project_state.settings.get("transcription_signature", "") or "").strip()
             cached_transcript_path = project_state.artifacts.get("transcript_segments", "")
             reused_transcript = (
@@ -777,7 +708,10 @@ class PrepareWorkflow:
             )
             has_imported_transcript = (
                 not force_transcription
-                and (use_imported_transcript or not cached_transcription_signature)
+                and (use_imported_transcript or (
+                    not is_assemblyai and not cached_transcription_signature
+                    and not project_state.settings.get("ocr_transcription_signature")
+                ))
                 and cached_transcript_path
                 and os.path.exists(cached_transcript_path)
             )
@@ -821,6 +755,21 @@ class PrepareWorkflow:
                         language=source_language,
                         on_progress=_on_capcut_progress,
                     )
+                elif is_assemblyai:
+                    try:
+                        raw_segments = self.engine_runtime.transcribe_audio_assemblyai(
+                            working_audio_path,
+                            language=source_language,
+                            audio_duration=audio_duration,
+                            on_progress=lambda pct, msg: _report_step("transcription", msg, pct),
+                            speaker_labels=speaker_diarization, on_speaker_turns=speaker_turns.extend,
+                        )
+                    except Exception:
+                        project_state.set_step_status("transcribe", "failed")
+                        if speaker_diarization:
+                            project_state.set_step_status("diarize", "failed")
+                        self.project_service.save_project(project_state)
+                        raise
                 elif is_remote_profile():
                     print("[ASR] Remote API mode: using single-pass transcription and sending full working audio to the PC server.")
                     raw_segments = self.engine_runtime.transcribe_audio(
@@ -943,47 +892,27 @@ class PrepareWorkflow:
                 raw_segments = speech_timing.align(raw_segments)
                 segment_models = self.segment_service.transcript_dicts_to_models(raw_segments)
                 project_state.set_setting("transcription_signature", transcription_signature)
+                project_state.set_setting("ocr_transcription_signature", "")
                 project_state.set_setting("transcript_imported", False)
-            if diarization_future is not None:
-                try:
-                    print("[Diarization] Waiting for parallel speaker detection to finish...")
-                    speaker_turns = diarization_future.result()
-                    self.project_service.save_json_artifact(
-                        project_state,
-                        "speaker_diarization",
-                        os.path.join("analysis", "speaker_diarization.json"),
-                        speaker_turns,
-                    )
-                    project_state.set_setting("speaker_diarization_signature", diarization_signature)
-                    print(
-                        f"[Diarization] Detected {len(speaker_turns)} speaker turn(s) "
-                        f"in {time.perf_counter() - diarization_started:.2f}s (parallel)"
-                    )
-                    project_state.set_step_status("diarize", "done")
-                    self.project_service.save_project(project_state)
-                except Exception:
-                    project_state.set_step_status("diarize", "failed")
-                    self.project_service.save_project(project_state)
-                    raise
-                finally:
-                    diarization_executor.shutdown(wait=True)
             if speaker_turns:
-                raw_segments = self._apply_speaker_labels(raw_segments, speaker_turns)
                 from services.character_workspace import apply_speaker_overrides, load_workspace
                 raw_segments = apply_speaker_overrides(raw_segments, load_workspace(project_state.project_root))
                 segment_models = self.segment_service.transcript_dicts_to_models(raw_segments)
-                labeled_count = sum(
-                    1 for segment in raw_segments if str(segment.get("speaker", "") or "").strip()
+                print(f"[Diarization] AssemblyAI returned {len(speaker_turns)} speaker turn(s).")
+            if not (reused_transcript or has_imported_transcript):
+                self.project_service.save_assemblyai_speaker_turns(project_state, speaker_turns, transcription_signature)
+
+            if speaker_diarization:
+                has_turns = bool(speaker_turns) or bool(
+                    reused_transcript
+                    and project_state.settings.get("speaker_diarization_signature") == transcription_signature
+                    and any(segment.metadata.get("speaker") for segment in segment_models)
                 )
-                speaker_count = len({
-                    str(segment.get("speaker", "") or "").strip()
-                    for segment in raw_segments
-                    if str(segment.get("speaker", "") or "").strip()
-                })
-                print(
-                    f"[Diarization] Applied speaker labels to {labeled_count}/{len(raw_segments)} "
-                    f"transcript segment(s) across {speaker_count} detected speaker(s)."
-                )
+                project_state.set_step_status("diarize", "done" if has_turns else "failed")
+                if not has_turns:
+                    message = "AssemblyAI returned a transcript without speaker labels."
+                    print(f"[Diarization] {message}")
+                    _report_step("diarization", message, 100)
             transcribe_elapsed = time.perf_counter() - transcribe_started
             print(f"Success: Generated {len(segment_models)} segments.")
             print(f"[Timing] Transcribe step: {transcribe_elapsed:.2f}s")
@@ -1016,6 +945,12 @@ class PrepareWorkflow:
         project_state.set_artifact("subtitle_original_srt", srt_original_path)
         self.project_service.save_project(project_state)
 
+
+        if transcript_only:
+            project_state.set_step_status("translate_raw", "skipped")
+            project_state.set_step_status("refine_translation", "skipped")
+            self.project_service.save_project(project_state)
+            return project_state
 
         if skip_translation:
             print("\n--- Step 4: Translation skipped (keep original text) ---")

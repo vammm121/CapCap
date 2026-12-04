@@ -960,6 +960,7 @@ def mix_audio_tracks(
     sample_rate: int = 16000,
     channels: int = 1,
     prevent_clipping: bool = False,
+    allow_silence: bool = False,
 ) -> str:
     """Mix timeline audio tracks into one PCM WAV.
 
@@ -1003,10 +1004,13 @@ def mix_audio_tracks(
             source_start_ms = 0
         normalized_tracks.append((raw, path, volume, start_ms, end_ms, source_start_ms))
 
+    shape = () if channels == 1 else (2,)
+    if not normalized_tracks and allow_silence and max_end_ms > 0:
+        silence = np.zeros((int(max_end_ms * sample_rate / 1000), *shape), dtype=np.float32)
+        return _atomic_write_wav(output_wav_path, silence, sample_rate)
     if not normalized_tracks:
         raise ValueError("No active audio tracks to mix.")
 
-    shape = () if channels == 1 else (2,)
     base_buffer = np.zeros((int(max_end_ms * sample_rate / 1000), *shape), dtype=np.float32)
     has_audio = False
     for raw, path, volume, start_ms, end_ms, source_start_ms in normalized_tracks:

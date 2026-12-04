@@ -10,7 +10,7 @@ for p in (PROJECT_ROOT, APP_DIR, UI_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 from main_window import VideoTranslatorGUI, _relaunch_launcher
 
 app = QApplication.instance() or QApplication([])
@@ -138,6 +138,217 @@ class TestProjectSwitch(unittest.TestCase):
         mock_view = QWidget()
         backend = QtMediaPlayerBackend(mock_view)
         self.assertFalse(backend.is_closed())
+
+    def test_mask_refresh_works_with_compatible_and_bootstrap_players(self):
+        from utils.bootstrap_media_backend import _BootstrapMediaBackend
+        from utils.media_backend import QtMediaPlayerBackend
+
+        view = QWidget()
+        gui = MagicMock(spec=VideoTranslatorGUI)
+        gui.video_view = view
+        for backend in (QtMediaPlayerBackend(view), _BootstrapMediaBackend()):
+            gui.media_player = backend
+            VideoTranslatorGUI._apply_mask_to_preview(gui, regions=[])
+            VideoTranslatorGUI._apply_mask_to_preview(gui, regions=[{"mode": "pixelate"}])
+
+    def test_close_with_compatible_preview_runs_cleanup(self):
+        from PySide6.QtGui import QCloseEvent
+        from PySide6.QtWidgets import QMainWindow
+        from widgets import VideoView
+
+        with patch.object(VideoTranslatorGUI, "__init__", QMainWindow.__init__):
+            gui = VideoTranslatorGUI()
+        gui.current_project_state = None
+        gui.video_view = VideoView(gui)
+        gui.media_player = None
+        gui.settings = MagicMock()
+        for method in ("_flush_pending_timeline_persist", "persist_project_blur_state",
+                       "persist_project_mask_state", "save_user_settings", "cleanup_temp_preview_files",
+                       "_terminate_workers"):
+            setattr(gui, method, MagicMock())
+        try:
+            gui.video_view.blockSignals(True)
+            event = QCloseEvent()
+            with patch.object(QApplication, "quit") as quit_app:
+                gui.closeEvent(event)
+            self.assertTrue(event.isAccepted())
+            self.assertTrue(gui.video_view.signalsBlocked())
+            gui.save_user_settings.assert_called_once()
+            gui.settings.sync.assert_called_once()
+            gui.cleanup_temp_preview_files.assert_called_once()
+            gui._terminate_workers.assert_called_once_with(close_media=True)
+            quit_app.assert_called_once()
+        finally:
+            gui.deleteLater()
+
+    def test_preview_cleanup_does_not_reenter_player_from_position_signal(self):
+        from types import SimpleNamespace
+
+        from PySide6.QtCore import QUrl
+        from utils.display_utils import cleanup_temp_preview_files
+        from utils.media_backend import QtMediaPlayerBackend
+
+        view = QWidget()
+        backend = QtMediaPlayerBackend(view)
+        update_volume = MagicMock()
+        backend.positionChanged.connect(update_volume)
+        gui = SimpleNamespace(
+            media_player=backend, last_preview_video_path="", last_exact_preview_5s_path="",
+            last_exact_preview_frame_path="", cleanup_file_if_exists=MagicMock(), processed_artifacts={},
+        )
+
+        with patch.object(backend._player, "stop", side_effect=lambda: backend._player.positionChanged.emit(0)):
+            cleanup_temp_preview_files(gui)
+
+        update_volume.assert_not_called()
+        self.assertTrue(backend._player.source().isEmpty())
+        QApplication.processEvents()
+        update_volume.assert_not_called()
+
+        with patch.object(backend._player, "source", return_value=QUrl.fromLocalFile("video.mp4")), \
+             patch.object(backend._player, "position", return_value=100):
+            backend._player.positionChanged.emit(100)
+            update_volume.assert_not_called()
+            QApplication.processEvents()
+            update_volume.assert_called_once_with(100)
+
+        update_volume.reset_mock()
+        with patch.object(backend._player, "setSource", side_effect=lambda _: backend._player.positionChanged.emit(0)):
+            backend.setSource(QUrl())
+        update_volume.assert_not_called()
+        QApplication.processEvents()
+        update_volume.assert_not_called()
+
+    def test_compatible_preview_warning_leaves_settings_accessible(self):
+        from PySide6.QtCore import Qt, QTimer
+        from PySide6.QtWidgets import QPushButton
+        from utils.media_utils import setup_media_player
+        from widgets import VideoView
+
+        gui = QWidget()
+        gui.video_view = VideoView(gui)
+        gui.play_btn = QPushButton(gui)
+        gui.stop_btn = QPushButton(gui)
+        for method in ("position_changed", "duration_changed", "_on_preview_state_changed", "toggle_play", "stop_video"):
+            setattr(gui, method, MagicMock())
+        watchdog = QTimer(gui)
+        watchdog.setSingleShot(True)
+        watchdog.timeout.connect(lambda: app.activeModalWidget().close() if app.activeModalWidget() else None)
+        gui.show()
+        try:
+            with patch("utils.media_utils.get_mpv_startup_diagnostic", return_value={"summary": "Missing MPV"}):
+                setup_media_player(gui)
+                watchdog.start(100)
+                app.processEvents()
+            warning = gui.findChild(QMessageBox)
+            self.assertIsNotNone(warning)
+            self.assertTrue(warning.isVisible())
+            self.assertEqual(warning.windowModality(), Qt.WindowModality.NonModal)
+            self.assertIsNone(app.activeModalWidget())
+        finally:
+            watchdog.stop()
+            gui.close()
+            gui.deleteLater()
+            app.processEvents()
+
+    def test_compatible_preview_exposes_text_logo_and_blur_editing(self):
+        from PySide6.QtCore import QEvent, QPoint, Qt
+        from PySide6.QtGui import QColor, QImage
+        from PySide6.QtMultimedia import QVideoFrame
+        from PySide6.QtTest import QTest
+        from utils.media_backend import create_media_backend
+        from widgets import VideoView
+
+        view = VideoView()
+        view.resize(640, 420)
+        view.set_video_dimensions(640, 360)
+        view.set_preview_aspect_ratio("9:16")
+        view.set_preview_scale_mode("fill")
+        view.show()
+        backend = create_media_backend(view)
+        self.assertEqual(backend.backend_name, "qt")
+        regions = [{"x": .43, "y": .25, "width": .14, "height": .25}]
+
+        def drag(overlay, start, delta):
+            self.assertIs(overlay.parentWidget(), view)
+            self.assertTrue(overlay.isVisible())
+            QTest.mousePress(overlay, Qt.LeftButton, pos=start)
+            QTest.mouseMove(overlay, start + delta)
+            QTest.mouseRelease(overlay, Qt.LeftButton, pos=start + delta)
+
+        try:
+            with patch.object(QApplication, "activeWindow", return_value=view):
+                view.set_blur_regions_normalized(regions)
+                view.set_blur_edit_enabled(True)
+                QApplication.sendEvent(view, QEvent(QEvent.WindowDeactivate))
+                original = view.blur_overlay.region_rect(0)
+                drag(view.blur_overlay, original.bottomRight().toPoint(), QPoint(10, 20))
+                self.assertGreater(view.get_blur_region_normalized()["height"], .25)
+                view.set_blur_edit_enabled(False)
+
+                view.set_logo("", .44, .24, .12, .25)
+                original = view.logo_overlay.get_logo_rect()
+                logo_box = view.logo_overlay.region_rect(0)
+                drag(view.logo_overlay, logo_box.bottomRight().toPoint(), QPoint(10, 20))
+                self.assertGreater(view.logo_overlay.get_logo_rect().height(), original.height())
+                view.set_logo_editable(False)
+
+                view.set_text_layers([{"id": "title", "text": "Title", "x": .5, "y": .6}], "title")
+                view.set_text_layer_editable(True)
+                text_moved = MagicMock()
+                view.textLayerMoved.connect(text_moved)
+                text_rect, *_ = view.text_overlay._rect_for(view.text_overlay._items[0])
+                drag(view.text_overlay, text_rect.center().toPoint(), QPoint(25, 20))
+                self.assertEqual(text_moved.call_args.args[0], "title")
+                self.assertGreater(text_moved.call_args.args[2], .6)
+
+                image = QImage(640, 360, QImage.Format_RGB32)
+                image.fill(QColor("red"))
+                surface = view.qt_video_surface
+                surface.video_item.videoSink().setVideoFrame(QVideoFrame(image))
+                backend.set_blur_region(regions)
+                QApplication.processEvents()
+                self.assertTrue(surface.blur_item.isVisible())
+                canvas = view.get_preview_canvas_rect()
+                visible_frame = QPoint(round(canvas.center().x()), round(canvas.top() + 30))
+                preview_image = view.grab().toImage()
+                self.assertEqual(preview_image.pixelColor(visible_frame), QColor("red"))
+                self.assertNotEqual(preview_image.pixelColor(QPoint(30, visible_frame.y())), QColor("red"))
+                surface.set_playing(True)
+                self.assertFalse(surface.blur_item.isVisible())
+                surface.set_playing(False)
+                QApplication.processEvents()
+                self.assertTrue(surface.blur_item.isVisible())
+                backend.setSource("")
+        finally:
+            backend.close()
+            view.close()
+            view.deleteLater()
+            QApplication.processEvents()
+
+    def test_compatible_preview_attaches_after_mpv_initialization_fails(self):
+        from PySide6.QtCore import Qt
+        from utils import media_backend
+        from widgets.mpv_video_view import MpvVideoView
+
+        view = MpvVideoView()
+        native_surface = view.video_surface
+        with (
+            patch.object(media_backend, "MpvMediaPlayerBackend", side_effect=RuntimeError("test")),
+            patch.object(media_backend, "_MPV_STARTUP_DIAGNOSTIC", None),
+        ):
+            backend = media_backend.create_media_backend(view)
+        try:
+            self.assertEqual(backend.backend_name, "qt")
+            self.assertIsNot(view.video_surface, native_surface)
+            self.assertFalse(view.video_surface.testAttribute(Qt.WA_NativeWindow))
+            self.assertIs(view.qt_video_surface.parentWidget(), view.video_surface)
+            self.assertIs(view.blur_overlay.parentWidget(), view)
+        finally:
+            backend.close()
+            view.close()
+            view.deleteLater()
+            QApplication.processEvents()
 
     def test_sync_segments_empty_clears_subtitle_layers(self):
         """Verify sync_segments_to_dub_subtitle_layers clears TS1 layers when segments list is empty."""

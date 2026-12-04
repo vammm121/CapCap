@@ -61,6 +61,16 @@ Korean and Russian currently require ElevenLabs unless a matching local voice is
 added. Preview speech uses the selected output language. Japanese, Korean and
 Thai subtitles require a font containing those characters on the rendering PC.
 
+### AssemblyAI transcription
+
+Open **Settings → Transcription**, choose **AssemblyAI (Cloud)**, paste your API key from the [AssemblyAI dashboard](https://www.assemblyai.com/dashboard), and save. Choose a source language or **Auto Detect**. Select **Run to Transcript** for the original subtitle track, or **Re-transcript** to run recognition again. **Transcribe Selected Range** can send a single selection.
+
+For batch processing, select AssemblyAI in each video's **Performance** settings, then start the queue. CapCap stores the key in application settings and uses it across projects. Clearing and saving the field removes the key. Exporting a processed video uses the saved project.
+
+To add speaker labels, enable **Context → Speaker detection** before creating an AssemblyAI transcript. For an existing transcript without labels, choose **Re-transcript** to request them. **Context & addressing analysis** uses saved labels and transcript text. It also works with imported transcripts and other engines.
+
+AssemblyAI receives the audio over the internet. Transcription may incur charges on your AssemblyAI account, and uploads are subject to the provider's limits and retention policy. [AssemblyAI pricing](https://www.assemblyai.com/pricing) · [Data retention](https://www.assemblyai.com/docs/data-retention-and-model-training)
+
 ### Whisper transcript cleanup
 
 Open **Settings → Transcription** while **Audio (Whisper)** is selected to adjust two cleanup options. Both are enabled by default and apply to new Whisper transcriptions:
@@ -182,6 +192,12 @@ OCR Translator is independent of subtitle transcription. Open it from the previe
 - CapCap supports multiple TTS engines: **ElevenLabs TTS** (high-fidelity studio quality), **Piper TTS** (local offline), **Edge TTS** (online Microsoft voices), **CapCut TTS** (expressive online voices), and **VieNeu TTS** (Vietnamese voice cloning).
 - Open the **Voice Clone** dialog to clone voices from custom reference audio files or pick from bundled sample voices.
 - Voice pitch, rate, and volume can be adjusted per speaker or per individual subtitle segment in the Subtitle Inspector.
+
+### OmniVoice Studio API
+
+Start OmniVoice Studio and save a voice profile there. In CapCap, open **Voice** and choose **OmniVoice Studio API**. Set **Studio address** to the address of that instance and click **Load Studio profiles**. The default is `http://127.0.0.1:8080`. CapCap shows how many profiles the API returned and marks profiles that use a different output language.
+
+Use **Preview voice** to listen to a sample or **Generate Voice / TTS** to dub the subtitles. Each Performance job uses the Studio address saved when configuring that video. Keep that Studio instance running while CapCap generates the voice. Click **Load Studio profiles** again after saving or changing profiles in Studio.
 
 ### ElevenLabs TTS Setup & Permissions
 

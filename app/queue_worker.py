@@ -10,6 +10,7 @@ def run_job(workspace, video, config, progress=print, *, task="full", on_step=No
     from services.workflow_runtime import WorkflowRuntime
     from services.gui_project_bridge import GUIProjectBridge
     from audio_mixer import mix_audio_tracks
+    from audio_output import FORMATS, normalize_audio_quality, resolve_clean_background
     from services.voice_edit_service import group_voice_segments, merge_generated_voice_segments
     from services.reading_rhythm import fit_reading_rhythm, prefers_reading_rhythm, shift_source_subtitles
     from services.time_warp_service import TimeWarpService
@@ -152,9 +153,27 @@ def run_job(workspace, video, config, progress=print, *, task="full", on_step=No
         return {"status":"processed","output":"","project":state_path}
     tracks = []
     audio = config.get("audio", {})
-    original = context["last_music_path"] if prepare.get("audio_handling_mode") == "clean" else context["last_extracted_audio"]
+    export = dict(config["export"])
+    saved_quality = (config.get("controls", {}).get("export_audio_quality_combo") or {}).get("data")
+    audio_quality = normalize_audio_quality(state.settings.get("export_audio_quality") or export.get("audio_quality") or saved_quality)
+    export["audio_quality"] = audio_quality
+    sample_rate, channels, _ = FORMATS[audio_quality]
+    clean_audio = state.settings.get("audio_handling_mode", prepare.get("audio_handling_mode")) == "clean"
+    original = resolve_clean_background(state) if clean_audio else context["last_extracted_audio"]
+    original_settings = audio.get("original", {})
+    if (mode in {"voice", "both"} and clean_audio and not existing_audio and not original
+            and not original_settings.get("muted") and float(original_settings.get("volume", 100)) > 0):
+        from video_processor import _has_audio_stream
+
+        if _has_audio_stream(video):
+            raise RuntimeError("Cleaner voice needs a separated background. Prepare Cleaner Audio in the editor before exporting.")
+    if mode in {"voice", "both"} and channels == 2 and not clean_audio and not existing_audio:
+        from video_processor import _has_audio_stream
+
+        if _has_audio_stream(video):
+            original = video
     if original:
-        tracks.append(dict(path=original, start=0, end=duration, time_warps=warps, **audio.get("original", {})))
+        tracks.append(dict(path=original, start=0, end=duration, time_warps=warps, **original_settings))
     if generated:
         tracks.append(dict(path=generated, start=0, end=duration, **audio.get("tts", {})))
     tracks.extend(audio.get("music", []))
@@ -165,11 +184,12 @@ def run_job(workspace, video, config, progress=print, *, task="full", on_step=No
         if on_step:
             on_step("mix_audio")
         mixed = str(Path(state.project_root)/"audio"/"queue_mix.wav")
-        mix_audio_tracks(tracks=tracks, output_wav_path=mixed, total_duration_ms=int(duration*1000))
+        mix_audio_tracks(tracks=tracks, output_wav_path=mixed, total_duration_ms=int(duration*1000),
+                         sample_rate=sample_rate, channels=channels, prevent_clipping=True,
+                         allow_silence=any(os.path.isfile(track.get("path") or "") for track in tracks))
         state.set_artifact("mixed_vi",mixed)
         state.set_step_status("mix_audio","done")
         service.save_project(state)
-    export = dict(config["export"])
     export["subtitle_style"] = style
     folder = Path(config.get("output_dir") or Path(state.project_root)/"export")
     folder.mkdir(parents=True, exist_ok=True)
@@ -189,8 +209,10 @@ def run_job(workspace, video, config, progress=print, *, task="full", on_step=No
 
 def main():
     spec = json.loads(Path(os.environ["CAPCAP_QUEUE_JOB_FILE"]).read_text(encoding="utf-8"))
+    from engines.omnivoice_api import BASE_URL, STUDIO_URL_ENV, normalize_studio_url
     from services.processing_queue import ENV_KEYS
     os.environ.update({str(k): str(v) for k,v in spec["config"].get("environment", {}).items() if k in ENV_KEYS})
+    os.environ[STUDIO_URL_ENV] = normalize_studio_url(spec["config"].get("omnivoice_studio_url") or BASE_URL)
     # Qt fonts are needed for text overlays during export; no GUI/player is loaded.
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from PySide6.QtWidgets import QApplication

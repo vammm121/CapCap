@@ -96,8 +96,11 @@ class VoiceCatalogService:
                 print(f"[VoiceCatalog] Failed to load VieNeu voices: {e}")
 
             if not is_remote:
+                from engines.omnivoice_api import cached_profiles
                 from engines.omnivoice_tts import list_voices
+
                 normalized_voices.extend(self._normalize_loaded_voice(v) for v in list_voices())
+                normalized_voices.extend(cached_profiles())
 
             # Include CapCut voices
             try:

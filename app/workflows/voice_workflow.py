@@ -256,7 +256,7 @@ class VoiceWorkflow:
             if segment_provider == "elevenlabs" and not self._is_valid_elevenlabs_audio(wav_path):
                 continue
             segment_model_id = model_id if segment_provider == "elevenlabs" else None
-            segment_language_code = language_code if segment_provider in {"elevenlabs", "omnivoice"} else None
+            segment_language_code = language_code if segment_provider in {"elevenlabs", "omnivoice", "omnivoice_api"} else None
             cache_key = segment_cache_key(
                 text=text,
                 voice_name=segment_voice_name,
@@ -764,7 +764,7 @@ class VoiceWorkflow:
             on_progress=on_progress,
             normalizer_dictionary=normalizer_dictionary,
         )
-        if self._voice_provider(voice_name) == "omnivoice":
+        if self._voice_provider(voice_name) in {"omnivoice", "omnivoice_api"}:
             synthesize_kwargs["language_code"] = language_code
         if self._voice_provider(voice_name) == "elevenlabs":
             synthesize_kwargs["language_code"] = self._normalize_language_code(language_code)
@@ -1387,7 +1387,7 @@ class VoiceWorkflow:
                 validate_voice_language(segment_voice_name, effective_language_code, model_id=effective_model_id)
                 validated_voices.add(segment_voice_name)
             segment_model_id = effective_model_id if segment_provider == "elevenlabs" else None
-            segment_language_code = effective_language_code if segment_provider in {"elevenlabs", "omnivoice"} else None
+            segment_language_code = effective_language_code if segment_provider in {"elevenlabs", "omnivoice", "omnivoice_api"} else None
             cache_key = self._segment_cache_key(
                 text=txt,
                 voice_name=segment_voice_name,
@@ -1402,7 +1402,7 @@ class VoiceWorkflow:
             cached_wav = str(cache_entry.get("wav_path", "")).strip()
             cached_key = str(cache_entry.get("cache_key", "")).strip()
             cached_usable = cached_key == cache_key and cached_wav.endswith(cache_suffix) and os.path.isfile(cached_wav)
-            if cached_usable and segment_provider == "elevenlabs":
+            if cached_usable and segment_provider in {"elevenlabs", "omnivoice_api"}:
                 cached_usable = self._is_valid_elevenlabs_audio(cached_wav)
                 if not cached_usable:
                     manifest_segments.pop(str(global_idx), None)
@@ -1411,7 +1411,7 @@ class VoiceWorkflow:
                 cached_wav = str(cache_entry.get("wav_path", "")).strip()
                 cached_key = str(cache_entry.get("cache_key", "")).strip()
                 cached_usable = cached_key == cache_key and cached_wav.endswith(cache_suffix) and os.path.isfile(cached_wav)
-                if cached_usable and segment_provider == "elevenlabs":
+                if cached_usable and segment_provider in {"elevenlabs", "omnivoice_api"}:
                     cached_usable = self._is_valid_elevenlabs_audio(cached_wav)
                     if not cached_usable:
                         manifest_by_cache_key.pop(cache_key, None)
@@ -1487,7 +1487,7 @@ class VoiceWorkflow:
                     cache_hits += 1
                 except Exception:
                     pass
-            elif pending_providers == {"omnivoice"}:
+            elif pending_providers == {"omnivoice"} or "omnivoice_api" in pending_providers:
                 worker_count = 1
             elif pending_providers == {"edge"}:
                 worker_count = 1
@@ -1556,7 +1556,7 @@ class VoiceWorkflow:
         elevenlabs_first_failure = {"error": None}
 
         def _run_synthesis_job(job):
-            if job["provider"] == "omnivoice" and (omnivoice_failure_event.is_set() or _is_stopped()):
+            if job["provider"] in {"omnivoice", "omnivoice_api"} and (omnivoice_failure_event.is_set() or _is_stopped()):
                 raise RuntimeError("OmniVoice synthesis was stopped.")
             output_path = str(job["wav_path"])
             if job["provider"] == "elevenlabs":
@@ -1591,7 +1591,7 @@ class VoiceWorkflow:
                             elevenlabs_first_failure["error"] = exc
                         elevenlabs_failure_event.set()
                     raise
-            if job["provider"] == "omnivoice":
+            if job["provider"] in {"omnivoice", "omnivoice_api"}:
                 kwargs["language_code"] = job["language_code"]
                 kwargs["on_progress"] = on_progress
                 try:
@@ -1758,14 +1758,15 @@ class VoiceWorkflow:
                             if not self._is_valid_elevenlabs_audio(seg_wav):
                                 raise RuntimeError("ElevenLabs output could not be saved as valid audio.")
                     except Exception as exc:
-                        if job["provider"] == "omnivoice":
+                        if job["provider"] in {"omnivoice", "omnivoice_api"}:
                             omnivoice_failure_event.set()
                             for pending_future in future_map:
                                 pending_future.cancel()
                             manifest["segments"] = manifest_segments
                             manifest["by_cache_key"] = manifest_by_cache_key
                             self._save_manifest(tmp_dir, manifest)
-                            raise RuntimeError(f"OmniVoice failed at subtitle segment {idx + 1}: {exc}") from exc
+                            label = "OmniVoice Studio" if job["provider"] == "omnivoice_api" else "OmniVoice"
+                            raise RuntimeError(f"{label} failed at subtitle segment {idx + 1}: {exc}") from exc
                         if job["provider"] == "elevenlabs":
                             with elevenlabs_failure_lock:
                                 exc = elevenlabs_first_failure["error"] or exc

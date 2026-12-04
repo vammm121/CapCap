@@ -66,9 +66,11 @@ def _get_session():
         path = _model_path()
         if not os.path.exists(path):
             raise FileNotFoundError(f"ONNX model not found: {path}")
-        _ensure_cuda_runtime()
-        available = ort.get_available_providers()
-        providers = [p for p in ["CUDAExecutionProvider", "CPUExecutionProvider"] if p in available]
+        providers = ["CPUExecutionProvider"]
+        if (os.getenv("CAPCAP_DEVICE", "cuda").strip().lower() != "cpu"
+                and "CUDAExecutionProvider" in ort.get_available_providers()):
+            _ensure_cuda_runtime()
+            providers.insert(0, "CUDAExecutionProvider")
         _ONNX_SESSION = ort.InferenceSession(
             path,
             providers=providers,

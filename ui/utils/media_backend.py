@@ -6,7 +6,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QSignalBlocker, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 
 from app.services.time_warp_service import TimeWarpService
@@ -251,18 +251,22 @@ class QtMediaPlayerBackend(QObject):
 
     def __init__(self, video_view):
         super().__init__(video_view)
-        from widgets import VideoView
-
         self.backend_name = "qt"
         self.video_view = video_view
         self._player = QMediaPlayer()
         self._audio_output = QAudioOutput()
         self._player.setAudioOutput(self._audio_output)
-        if isinstance(video_view, VideoView):
-            self._player.setVideoOutput(video_view.video_item)
-        self._player.positionChanged.connect(self.positionChanged.emit)
+        attach_video_surface = getattr(video_view, "attach_qt_video_surface", None)
+        self._video_surface = attach_video_surface() if callable(attach_video_surface) else None
+        if self._video_surface is not None:
+            self._player.setVideoOutput(self._video_surface.video_item)
+        # Qt can emit this while stop() or setSource() still holds audio locks.
+        # The timeline updates volume, so forward only after Qt returns.
+        self._player.positionChanged.connect(self._forward_position, Qt.ConnectionType.QueuedConnection)
         self._player.durationChanged.connect(self.durationChanged.emit)
         def _on_qt_state_changed(s):
+            if self._video_surface is not None:
+                self._video_surface.set_playing(s == QMediaPlayer.PlayingState)
             if getattr(self, "_video_frozen", False):
                 return
             self.stateChanged.emit(int(s.value))
@@ -280,6 +284,12 @@ class QtMediaPlayerBackend(QObject):
         self._video_time_warps = []
         self._base_playback_rate = 1.0
         self._current_applied_speed = 1.0
+        self._is_closed = False
+
+    @Slot("qint64")
+    def _forward_position(self, position):
+        if not self._player.source().isEmpty() and position == self._player.position():
+            self.positionChanged.emit(position)
 
     def _get_warp_speed_for_media_time(self, media_time_s: float) -> float:
         return TimeWarpService.speed_at_media_time(media_time_s, _playback_warp_plan(self))
@@ -326,6 +336,10 @@ class QtMediaPlayerBackend(QObject):
         self._player.play()
 
     def setSource(self, source):
+        path = source.toString() if isinstance(source, QUrl) else str(source)
+        if self._video_surface is not None and path != getattr(self, "_qt_source", ""):
+            self._video_surface.clear_frame()
+        self._qt_source = path
         self._source_path = source.toLocalFile() if isinstance(source, QUrl) else str(source)
         self._player.setSource(source)
 
@@ -392,9 +406,16 @@ class QtMediaPlayerBackend(QObject):
         return None
 
     def set_blur_region(self, blur_region=None):
-        return None
+        if self._video_surface is not None:
+            self._video_surface.set_blur_regions(blur_region)
 
     def clear_blur_region(self):
+        self.set_blur_region()
+
+    def set_mask_region(self, mask_region=None):
+        return None
+
+    def clear_mask_region(self):
         return None
 
     def set_color_filter_state(self, state=None):
@@ -462,10 +483,15 @@ class QtMediaPlayerBackend(QObject):
         pass
 
     def close(self):
-        pass
+        if self._is_closed:
+            return
+        self._is_closed = True
+        with QSignalBlocker(self):
+            self.setSource(QUrl())
+            self._player.setVideoOutput(None)
 
     def is_closed(self) -> bool:
-        return False
+        return self._is_closed
 
 
 class MpvMediaPlayerBackend(QObject):
@@ -2091,7 +2117,7 @@ def create_media_backend(video_view):
     # preview_panel selected VideoView only after MPV preflight failed. Do not
     # retry MPV against that Qt-specific widget: it could obscure the original
     # diagnostic and leave an incompatible player/view pairing.
-    if not hasattr(video_view, "get_mpv_target_winid"):
+    if not getattr(video_view, "uses_native_video_surface", False):
         return QtMediaPlayerBackend(video_view)
     try:
         backend = MpvMediaPlayerBackend(video_view)

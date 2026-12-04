@@ -342,7 +342,6 @@ def open_resource_manager(workspace_root: str = None, parent=None,
             "cuda:whisper": "Download GPU Pack",
             "sensevoice:model": "Download SenseVoice",
             "ocr:engine": "Download Rapid OCR",
-            "diarization:model": "Download Speaker Model",
             "voice:pack": "Download Voices",
             "voice:pack-en": "Download Voices",
             "voice:vieneu": "Download VieNeu Models",
@@ -471,7 +470,6 @@ def open_resource_manager(workspace_root: str = None, parent=None,
         cpu_items = [r for r in resources if r.get("kind") in {"sensevoice", "whisper_cpu", "ocr"}]
         gpu_kinds = {"ai", "whisper", "cuda"}
         gpu_items = [r for r in resources if r.get("kind") in gpu_kinds]
-        speaker_items = [r for r in resources if r.get("kind") == "diarization"]
         voice_items = [r for r in resources if r.get("kind") == "voice"]
 
         if cpu_items:
@@ -494,11 +492,6 @@ def open_resource_manager(workspace_root: str = None, parent=None,
                 _add_card(item, gpu_layout)
             content_layout.addWidget(gpu_card)
 
-        if speaker_items:
-            speaker_card, speaker_layout = _make_section("Speaker Detection Resources", expanded=False)
-            for item in speaker_items:
-                _add_card(item, speaker_layout)
-            content_layout.addWidget(speaker_card)
 
         for item in voice_items:
             _add_card(item, content_layout)

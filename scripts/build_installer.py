@@ -11,11 +11,6 @@ import sys
 import urllib.request
 from pathlib import Path
 
-if __package__:
-    from .build_nemotron_runtime import payload_present
-else:
-    from build_nemotron_runtime import payload_present
-
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
@@ -73,15 +68,12 @@ def find_iscc() -> Path | None:
 
 
 def build_app(windowed: bool = True) -> bool:
-    if not payload_present(ROOT_DIR):
-        prepare = subprocess.run([sys.executable, str(ROOT_DIR / "scripts" / "build_nemotron_runtime.py")], cwd=ROOT_DIR)
-        if prepare.returncode:
-            return False
-    spec_file = "CapCap_gui.spec" if windowed else "CapCap.spec"
+    spec_file = "CapCap.spec"
+    env = {**os.environ, "CAPCAP_WINDOWED_BUILD": "1" if windowed else "0"}
     print(f"\n[*] Đang đóng gói ứng dụng bằng PyInstaller ({spec_file})...")
     python_exe = sys.executable
     cmd = [python_exe, "-m", "PyInstaller", "--clean", "-y", str(ROOT_DIR / spec_file)]
-    res = subprocess.run(cmd, cwd=str(ROOT_DIR))
+    res = subprocess.run(cmd, cwd=str(ROOT_DIR), env=env)
     if res.returncode != 0:
         print(f"\n[Error] PyInstaller thất bại với mã lỗi {res.returncode}")
         return False

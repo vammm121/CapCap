@@ -313,7 +313,7 @@ class CharacterEditor(QDialog):
         splitter.setSizes([220, 670, 430])
 
         buttons = QHBoxLayout()
-        for label, action in ((t("Undo changes"), self.restore), (t("Detect speakers again"), controller.rerun_speakers),
+        for label, action in ((t("Undo changes"), self.restore), (t("How to detect speakers"), controller.show_speaker_detection_help),
                               (t("Analyze context again"), controller.rerun_context)):
             button = QPushButton(label)
             button.clicked.connect(action if action == self.restore else lambda _=False, fn=action: self.rerun(fn))

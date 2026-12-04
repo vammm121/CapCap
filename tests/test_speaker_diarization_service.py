@@ -7,7 +7,7 @@ APP = Path(__file__).resolve().parents[1] / "app"
 if str(APP) not in sys.path:
     sys.path.insert(0, str(APP))
 
-from services.speaker_diarization_service import SpeakerDiarizationService
+from services.speaker_diarization_service import RUNTIME_FILES, SpeakerDiarizationService
 
 
 def test_nemotron_rttm_preserves_overlapping_speakers():
@@ -22,6 +22,21 @@ def test_nemotron_rttm_preserves_overlapping_speakers():
         {"start": 2.5, "end": 3.35, "speaker": "SPEAKER_01"},
     ]
     assert SpeakerDiarizationService._parse_rttm("") == []
+
+
+def test_nemotron_readiness_requires_complete_runtime(monkeypatch, tmp_path):
+    service = SpeakerDiarizationService
+    monkeypatch.setenv("CAPCAP_DEVICE", "cpu")
+    monkeypatch.setattr(service, "has_model", lambda: True)
+    monkeypatch.setattr(service, "_executable", lambda device: tmp_path / device / "nemo-speech.exe")
+    cpu_runtime = tmp_path / "cpu"
+    cpu_runtime.mkdir()
+    (cpu_runtime / "nemo-speech.exe").touch()
+    assert "runtime is missing" in service.missing_resource()
+
+    for name in RUNTIME_FILES:
+        (cpu_runtime / name).touch()
+    assert service.missing_resource() == ""
 
 
 @pytest.mark.parametrize(("mode", "expected"), [("cuda", ["cuda", "cpu"]), ("cpu", ["cpu"])])

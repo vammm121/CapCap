@@ -1,5 +1,4 @@
 from copy import deepcopy
-from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal, Qt
 from PySide6.QtWidgets import QCheckBox, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget
@@ -14,41 +13,22 @@ class CharacterAnalysisWorker(QThread):
     progress = Signal(str, int, int)
     completed = Signal(object, object, str)
 
-    def __init__(self, cues, video, audio, speakers, context, source_lang, target_lang, provider, parent):
+    def __init__(self, cues, source_lang, target_lang, provider, parent):
         super().__init__(parent)
         self.cues = deepcopy(cues)
-        self.video, self.audio = video, audio
-        self.speakers, self.context = speakers, context
         self.source_lang, self.target_lang, self.provider = source_lang, target_lang, provider
 
     def run(self):
-        data = None
-        turns = []
         try:
-            from services.speaker_diarization_service import SpeakerDiarizationService
-            from workflows.prepare_workflow import PrepareWorkflow
-            from engines.ffmpeg_adapter import FFmpegAdapter
-
-            if self.speakers:
-                self.progress.emit(t("Detecting speakers"), 0, 1)
-                audio = self.audio
-                if not Path(audio).is_file():
-                    Path(audio).parent.mkdir(parents=True, exist_ok=True)
-                    if not FFmpegAdapter().extract_audio(self.video, audio):
-                        raise RuntimeError(t("Audio extraction failed."))
-                turns = SpeakerDiarizationService().diarize(audio)
-                self.cues = PrepareWorkflow._apply_speaker_labels(self.cues, turns)
-                self.progress.emit(t("Detecting speakers"), 1, 1)
             if self.isInterruptionRequested():
-                raise InterruptedError(t("Canceled"))
-            if self.context:
-                data = analyze_characters(
-                    self.cues, self.source_lang, self.target_lang, self.provider,
-                    self.progress.emit, self.isInterruptionRequested,
-                )
-            self.completed.emit({"workspace": data, "turns": turns}, self.cues, "")
+                return
+            data = analyze_characters(
+                self.cues, self.source_lang, self.target_lang, self.provider,
+                self.progress.emit, self.isInterruptionRequested,
+            )
+            self.completed.emit(data, self.cues, "")
         except Exception as exc:
-            self.completed.emit({"workspace": None, "turns": turns} if turns else None, self.cues, str(exc))
+            self.completed.emit(None, self.cues, str(exc))
 
 
 class CharacterController(QObject):
@@ -146,18 +126,19 @@ class CharacterController(QObject):
             self.summary.setText(text)
         ready = not self.busy and not self.processing_running()
         has_transcript = self.transcript_ready()
-        self.prerequisite_hint.setVisible(not has_transcript)
+        assemblyai = self.gui.get_transcription_engine() == "assemblyai"
         reason = "" if has_transcript else t("Create or import a transcript first.")
+        hint = reason
+        if not hint and not any(speaker_of(cue) for cue in cues):
+            hint = self.speaker_detection_hint(assemblyai)
+        self.prerequisite_hint.setText(hint)
+        self.prerequisite_hint.setVisible(bool(hint))
         self.run_button.setToolTip(reason)
         self.open_button.setToolTip(reason)
-        self.run_button.setEnabled(
-            ready and bool(self.root()) and has_transcript
-            and ((self.gui.speaker_diarization_cb.isChecked() and self.gui.get_transcription_engine() != "ocr")
-                 or self.gui.character_context_cb.isChecked())
-        )
-        self.open_button.setEnabled(ready and bool(self.root()) and has_transcript)
-        audio_transcript = self.gui.get_transcription_engine() != "ocr"
-        self.gui.speaker_diarization_cb.setEnabled(not self.busy and audio_transcript)
+        self.run_button.setEnabled(ready and bool(root) and has_transcript and self.gui.character_context_cb.isChecked())
+        self.open_button.setEnabled(ready and bool(root) and has_transcript)
+        self.gui.speaker_diarization_cb.setEnabled(not self.busy and assemblyai)
+        self.gui.speaker_diarization_cb.setToolTip(self.speaker_detection_hint(assemblyai))
         self.gui.character_context_cb.setEnabled(not self.busy)
 
     def options_changed(self, *_):
@@ -187,22 +168,27 @@ class CharacterController(QObject):
         self.gui.project_service.save_project(state)
         self.refresh()
 
-    def run(self, _checked=False, *, speakers=None, context=None):
+    @staticmethod
+    def speaker_detection_hint(assemblyai):
+        if assemblyai:
+            return t("Enable speaker detection and create the AssemblyAI transcript again to add speaker labels.")
+        return t("Select AssemblyAI as the transcription engine to detect speakers when creating a transcript.")
+
+    def run(self, _checked=False, *, context=None):
         if self.busy:
             return
         state = self.gui.ensure_current_project()
         if state is None:
             return
         cues = self.gui.current_segments or []
-        speakers = self.gui.speaker_diarization_cb.isChecked() if speakers is None else speakers
-        speakers = bool(speakers and self.gui.get_transcription_engine() != "ocr")
         context = self.gui.character_context_cb.isChecked() if context is None else context
-        if not speakers and not context:
+        if not context:
             return
         if not self.transcript_ready():
             QMessageBox.information(self.gui, t("Characters & context"), t("Create or import a transcript first."))
             return
-        if (speakers and self.gui._detected_speaker_ids()) or (context and self.workspace().get("context")):
+        workspace = self.workspace()
+        if workspace.get("context"):
             if QMessageBox.question(self.gui, t("Analyze again"), t("Replace existing analysis and manual corrections for the selected tasks?")) != QMessageBox.Yes:
                 return
         if self.processing_running():
@@ -218,15 +204,12 @@ class CharacterController(QObject):
         provider = str(getattr(self.gui, "_last_translation_provider", "") or "")
         if provider in ("google", "bing"):
             provider = ""
-        audio = str(state.artifacts.get("extracted_audio") or state.artifacts.get("audio_extracted")
-                    or Path(root) / "source" / "extracted_audio.wav")
         worker = CharacterAnalysisWorker(
-            cues, self.gui.video_path_edit.text().strip(), audio, speakers, context,
-            self.gui.get_source_language_code(), self.gui.get_target_language_code(), provider, self.gui,
+            cues, self.gui.get_source_language_code(), self.gui.get_target_language_code(), provider, self.gui,
         )
         self.gui.character_analysis_thread = worker
         worker.progress.connect(self.progress)
-        worker.completed.connect(lambda result, rows, error: self.finished(root, speakers, worker, result, rows, error))
+        worker.completed.connect(lambda result, rows, error: self.finished(root, worker, result, rows, error))
         worker.finished.connect(lambda: self.worker_stopped(worker))
         worker.start()
 
@@ -240,7 +223,7 @@ class CharacterController(QObject):
         if worker:
             worker.requestInterruption()
 
-    def finished(self, root, speakers, worker, result, cues, error):
+    def finished(self, root, worker, result, cues, error):
         if self.dialog:
             self.dialog.canceled.disconnect(self.cancel)
             self.dialog.close()
@@ -251,27 +234,13 @@ class CharacterController(QObject):
         if error and not result:
             QMessageBox.warning(self.gui, t("Characters & context"), error)
             return
-        data = result["workspace"] or self.workspace()
-        if speakers:
-            from services.speaker_diarization_service import SpeakerDiarizationService
-            from workflows.prepare_workflow import PrepareWorkflow
-            state = self.gui.current_project_state
-            self.gui.project_service.save_json_artifact(
-                state, "speaker_diarization", "analysis/speaker_diarization.json", result["turns"],
-            )
-            state.set_setting("speaker_diarization_signature", PrepareWorkflow._speaker_diarization_signature(
-                worker.audio, SpeakerDiarizationService.cache_key(),
-            ))
-            data.pop("speaker_overrides", None)
-            data = with_speakers(data, cues)
-            for turn in result["turns"]:
-                data["profiles"].setdefault(turn["speaker"], {"name": turn["speaker"], "relations": {}})
-            if not result["workspace"]:
-                data["stale"] = bool(data.get("context"))
+        if not result:
+            return
+        overrides = self.workspace().get("speaker_overrides")
+        if overrides:
+            result["speaker_overrides"] = overrides
         self.busy = False
-        self.save_editor(data, cues, self.gui._speaker_voice_assignments(), manual=False)
-        if error:
-            QMessageBox.warning(self.gui, t("Characters & context"), error)
+        self.save_editor(result, cues, self.gui._speaker_voice_assignments(), manual=False)
 
     def worker_stopped(self, worker):
         if worker is self.gui.character_analysis_thread:
@@ -355,8 +324,9 @@ class CharacterController(QObject):
         self.gui.project_service.save_project(self.gui.current_project_state)
         self.gui.subtitle_controller.run_translation(selected_indexes=indexes)
 
-    def rerun_speakers(self):
-        self.run(speakers=True, context=False)
+    def show_speaker_detection_help(self):
+        hint = self.speaker_detection_hint(self.gui.get_transcription_engine() == "assemblyai")
+        QMessageBox.information(self.gui, t("Characters & context"), hint)
 
     def rerun_context(self):
-        self.run(speakers=False, context=True)
+        self.run(context=True)

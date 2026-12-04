@@ -4,6 +4,7 @@ import os
 from PySide6.QtWidgets import QComboBox, QCheckBox, QRadioButton, QSpinBox, QDoubleSpinBox, QSlider, QLineEdit
 from i18n import current_source_text, set_current_source_text
 
+from engines.omnivoice_api import BASE_URL, STUDIO_URL_ENV, normalize_studio_url, studio_url
 from services.processing_queue import ENV_KEYS
 
 
@@ -25,7 +26,7 @@ def capture(gui):
 def _capture(gui):
     controls = {}
     for name, widget in vars(gui).items():
-        if name == "video_path_edit" or any(word in name.lower() for word in ("password", "api_key", "token", "secret")):
+        if name in {"video_path_edit", "omnivoice_studio_url_edit"} or any(word in name.lower() for word in ("password", "api_key", "token", "secret")):
             continue
         if isinstance(widget, QComboBox):
             value = {"data": widget.currentData(), "text": current_source_text(widget)}
@@ -49,6 +50,7 @@ def _capture(gui):
     if overlay is not None:
         overlay._save_rect()
     return dict(controls=controls, environment={k: os.environ[k] for k in ENV_KEYS if k in os.environ},
+        omnivoice_studio_url=studio_url(),
         prepare=dict(mode=gui.get_output_mode_key(), audio_handling_mode=gui.get_audio_handling_mode(),
             source_language=gui.get_source_language_code(), target_language=gui.get_target_language_code(),
             translator_ai=gui.is_ai_polish_enabled(), translator_style=gui.get_ai_style_instruction(),
@@ -68,6 +70,7 @@ def _capture(gui):
         export=dict(subtitle_style=gui.get_subtitle_export_style(), output_quality=gui.get_output_quality_key(),
             output_fps=gui.get_output_fps_key(), output_ratio=gui.get_output_ratio_key(), output_scale_mode=gui.get_output_scale_mode_key(),
             output_fill_focus_x=fx, output_fill_focus_y=fy, video_filter_state=gui.get_video_filter_state(),
+            audio_quality=gui.get_export_audio_quality(),
             video_quality=str(gui.settings.value("export_video_quality", "medium") or "medium")),
         use_existing_audio=gui.using_existing_audio_source(), existing_audio_path=gui.resolve_selected_audio_path() if gui.using_existing_audio_source() else "",
         output_dir=gui.final_output_folder_edit.text().strip())
@@ -117,7 +120,21 @@ def restore(gui, config, *, refresh=True):
         overlay._load_rect()
     if not refresh:
         return
-    gui.refresh_voice_catalog_combos()
+    if hasattr(gui, "omnivoice_studio_url_edit"):
+        old_url = studio_url()
+        try:
+            url = normalize_studio_url(config.get("omnivoice_studio_url") or BASE_URL)
+        except ValueError:
+            url = BASE_URL
+        os.environ[STUDIO_URL_ENV] = url
+        gui.omnivoice_studio_url_edit.setText(url)
+        gui.omnivoice_api_status_label.clear()
+        if url != old_url:
+            gui.load_voice_preview_catalog()
+        else:
+            gui.refresh_voice_catalog_combos()
+    else:
+        gui.refresh_voice_catalog_combos()
     voice = config.get("voice", {}).get("voice_name", "")
     if voice:
         gui.set_voice_combo_value(gui.free_voice_combo, voice)

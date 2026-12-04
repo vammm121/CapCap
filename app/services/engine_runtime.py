@@ -10,6 +10,7 @@ class EngineRuntime:
         "whisper": ("engines.whisper_adapter", "WhisperAdapter"),
         "ocr": ("engines.ocr_adapter", "OcrAdapter"),
         "sensevoice": ("engines.sensevoice_adapter", "SenseVoiceAdapter"),
+        "assemblyai": ("engines.assemblyai_adapter", "AssemblyAIAdapter"),
         "translator": ("engines.translator_adapter", "TranslatorAdapter"),
         "demucs": ("engines.demucs_adapter", "DemucsAdapter"),
         "preview": ("engines.preview_adapter", "PreviewAdapter"),
@@ -95,6 +96,15 @@ class EngineRuntime:
 
     def transcribe_audio_sensevoice(self, audio_path: str, model_path: str, *, language: str = "auto", on_progress=None):
         return self.sensevoice.transcribe(audio_path, model_path, language=language, on_progress=on_progress)
+
+    def transcribe_audio_assemblyai(self, audio_path: str, *, language: str = "auto", on_progress=None,
+                                   audio_duration=None, speaker_labels=False, on_speaker_turns=None):
+        if audio_duration is None:
+            audio_duration = self.get_video_duration(audio_path)
+        return self._adapter("assemblyai").transcribe(
+            audio_path, language=language, on_progress=on_progress, audio_duration=audio_duration,
+            speaker_labels=speaker_labels, on_speaker_turns=on_speaker_turns,
+        )
 
     def transcribe_audio_capcut(self, audio_path: str, *, language: str = "auto", on_progress: callable = None):
         try:

@@ -258,6 +258,9 @@ class TestExportQualitySelection(unittest.TestCase):
 
 class TestExportPerformanceOptimizations(unittest.TestCase):
     def test_mux_audio_omits_faststart_for_temp_mux_and_keeps_for_regular_output(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        output_dir = Path(temp_dir.name)
         # 1. Copy branch
         captured_cmds = []
         def fake_run(cmd, **kwargs):
@@ -268,19 +271,19 @@ class TestExportPerformanceOptimizations(unittest.TestCase):
              patch("os.path.exists", return_value=True):
             # Temp mux
             preview_processor.mux_audio_into_video_for_preview(
-                "video.mp4", "audio.wav", "D:/temp/final_mux_123.mp4"
+                "video.mp4", "audio.wav", str(output_dir / "final_mux_123.mp4")
             )
             self.assertNotIn("-movflags", captured_cmds[-1])
             self.assertNotIn("+faststart", captured_cmds[-1])
 
             preview_processor.mux_audio_into_video_for_preview(
-                "video.mp4", "audio.wav", "D:/temp/preview_mux_123.mp4"
+                "video.mp4", "audio.wav", str(output_dir / "preview_mux_123.mp4")
             )
             self.assertNotIn("-movflags", captured_cmds[-1])
 
             # Regular output
             preview_processor.mux_audio_into_video_for_preview(
-                "video.mp4", "audio.wav", "D:/output/rendered.mp4"
+                "video.mp4", "audio.wav", str(output_dir / "rendered.mp4")
             )
             self.assertIn("-movflags", captured_cmds[-1])
             self.assertIn("+faststart", captured_cmds[-1])
@@ -293,13 +296,13 @@ class TestExportPerformanceOptimizations(unittest.TestCase):
         with patch("preview_processor._run_ffmpeg_with_h264_fallback", side_effect=fake_fallback), \
              patch("os.path.exists", return_value=True):
             preview_processor.mux_audio_into_video_for_preview(
-                "video.mp4", "audio.wav", "D:/temp/final_mux_123.mp4", output_fps=30
+                "video.mp4", "audio.wav", str(output_dir / "final_mux_123.mp4"), output_fps=30
             )
             self.assertNotIn("-movflags", captured_encode_cmds[-1])
             self.assertIn("-hwaccel", captured_encode_cmds[-1])
 
             preview_processor.mux_audio_into_video_for_preview(
-                "video.mp4", "audio.wav", "D:/output/rendered.mp4", output_fps=30
+                "video.mp4", "audio.wav", str(output_dir / "rendered.mp4"), output_fps=30
             )
             self.assertIn("-movflags", captured_encode_cmds[-1])
             self.assertIn("+faststart", captured_encode_cmds[-1])

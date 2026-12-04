@@ -1,6 +1,8 @@
 import json
 import os
 
+from app.engines.assemblyai_adapter import API_KEY_ENV, DESKTOP_KEY_ENV
+
 try:
     from i18n import current_source_text, set_current_source_text
 except ImportError:
@@ -24,6 +26,38 @@ ASR_FILTER_SETTINGS = {
         "CAPCAP_WHISPER_HALLUCINATION_SILENCE_SECONDS",
     ),
 }
+
+ASSEMBLYAI_KEY_SETTING = "assemblyai_api_key"
+OMNIVOICE_STUDIO_URL_SETTING = "omnivoice_studio_url"
+
+
+def assemblyai_key_for_settings(settings):
+    return str(settings.value(ASSEMBLYAI_KEY_SETTING, os.getenv(API_KEY_ENV, "")) or "").strip()
+
+
+def restore_assemblyai_key(settings):
+    os.environ[DESKTOP_KEY_ENV] = assemblyai_key_for_settings(settings)
+
+
+def save_assemblyai_key(settings, key):
+    settings.setValue(ASSEMBLYAI_KEY_SETTING, key.strip())
+    restore_assemblyai_key(settings)
+
+
+def restore_omnivoice_studio_url(settings):
+    from engines.omnivoice_api import BASE_URL, STUDIO_URL_ENV, normalize_studio_url
+
+    try:
+        url = normalize_studio_url(settings.value(OMNIVOICE_STUDIO_URL_SETTING, BASE_URL))
+    except ValueError:
+        url = BASE_URL
+    os.environ[STUDIO_URL_ENV] = url
+    return url
+
+
+def save_omnivoice_studio_url(settings, url):
+    settings.setValue(OMNIVOICE_STUDIO_URL_SETTING, url)
+    restore_omnivoice_studio_url(settings)
 
 
 def _asr_environment_value(value):
@@ -248,7 +282,7 @@ def load_user_settings(gui):
         pass
 
     saved_default_engine = str(s.value("default_transcription_engine", "") or "").strip().lower()
-    if saved_default_engine in {"whisper", "sensevoice", "ocr", "capcut"}:
+    if saved_default_engine in {"whisper", "sensevoice", "ocr", "capcut", "assemblyai"}:
         os.environ["TRANSCRIPTION_ENGINE"] = saved_default_engine
 
     # Voice selection, audio mode, subtitle style, and filters use the widget

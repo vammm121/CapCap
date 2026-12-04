@@ -9,7 +9,7 @@ import vieneu
 import sea_g2p
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
-project_root = Path(r"D:\CodingTime\CapCap")
+project_root = Path(SPECPATH).resolve()
 ui_root = project_root / "ui"
 app_root = project_root / "app"
 
@@ -17,8 +17,6 @@ import sys
 for _p in (str(project_root), str(ui_root), str(app_root)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
-
-from app.services.speaker_diarization_service import MODEL_DIR, MODEL_NAME, RUNTIME_DIR, RUNTIME_FILES
 
 datas = [
     (str(project_root / "assets"), "assets"),
@@ -36,9 +34,6 @@ datas = [
     # models; PiperVoice receives this config explicitly at runtime.
     (str(project_root / "models" / "piper" / "config.json"), "models/piper"),
     (str(project_root / "models" / "piper" / "voices.json"), "models/piper"),
-    (str(project_root / "models" / MODEL_DIR / MODEL_NAME), f"models/{MODEL_DIR}"),
-    (str(project_root / "installer" / "licenses" / "OpenMDW-1.1.txt"), f"models/{MODEL_DIR}"),
-    (str(project_root / "bin" / RUNTIME_DIR / "licenses"), f"bin/{RUNTIME_DIR}/licenses"),
     # Ship one ready-to-use offline transcription engine. Keep only the
     # quantized model and vocabulary; test audio, caches, and export docs stay
     # out of the installer and Whisper/OCR remain optional downloads.
@@ -61,12 +56,6 @@ datas = [
     (str(project_root / "models" / "vieneu" / "README.txt"), "models/vieneu"),
     (str(project_root / "ui" / "views" / "editor"), "views/editor"),
 ]
-for device in ("cpu", "cuda"):
-    runtime_files = (*RUNTIME_FILES, "ggml-cuda.dll") if device == "cuda" else RUNTIME_FILES
-    for filename in runtime_files:
-        relative_folder = f"bin/{RUNTIME_DIR}/{device}"
-        datas.append((str(project_root / relative_folder / filename), relative_folder))
-
 from app.utils.browser_extension_utils import collect_browser_extension_data
 datas += collect_browser_extension_data(project_root)
 datas += collect_data_files("piper")
@@ -162,10 +151,8 @@ a = Analysis(
         "services.chunking_service",
         "services.asr_merge_service",
         "services.segment_regroup_service",
-        # SpeakerDiarizationService is resolved lazily through services.__getattr__.
-        # Include its concrete module so the frozen worker can import it.
-        "services.speaker_diarization_service",
         # Dynamically loaded adapters (EngineRuntime uses importlib)
+        "engines.assemblyai_adapter",
         "engines.ffmpeg_adapter",
         "engines.preview_adapter",
         "engines.subtitle_adapter",
@@ -327,9 +314,8 @@ exe = EXE(
     strip=False,
     upx=True,
     upx_dir=str(project_root / "upx"),
-    # Keep the console build as the debugging/default configuration.  The
-    # windowed production spec sets CAPCAP_WINDOWED_BUILD=1 before executing
-    # this file.
+    # Keep the console build as the debugging/default configuration.
+    # The installer sets CAPCAP_WINDOWED_BUILD=1 for windowed builds.
     console=os.environ.get("CAPCAP_WINDOWED_BUILD", "0").strip() != "1",
     icon=str(project_root / "assets" / "capcap.ico"),
     disable_windowed_traceback=False,
@@ -342,6 +328,6 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_dir=str(project_root / "upx"),
-    upx_exclude=["onnxruntime*", "ffmpeg*", "ffprobe*", "mpv*", "cudnn*", "cublas*", "cudart*", "libomp*", "ggml*", "nemo*"],
+    upx_exclude=["onnxruntime*", "ffmpeg*", "ffprobe*", "mpv*", "cudnn*", "cublas*", "cudart*", "libomp*", "ggml*"],
     name="CapCap",
 )

@@ -92,11 +92,17 @@ _STATUS = {"phase": "idle", "message": "Idle", "progress": 0, "detail": ""}
 
 
 def _reload_env() -> None:
+    from engines.omnivoice_api import STUDIO_URL_ENV
+
+    studio_address = os.environ.get(STUDIO_URL_ENV)
     try:
         from dotenv import load_dotenv
         load_dotenv(os.path.join(WORKSPACE_ROOT, ".env"), override=True)
     except Exception:
         pass
+    finally:
+        if studio_address is not None:
+            os.environ[STUDIO_URL_ENV] = studio_address
 
 
 def _set_status(phase: str, message: str = "", progress: int | None = None, detail: str = "") -> None:
@@ -440,6 +446,8 @@ class CapCapRemoteHandler(BaseHTTPRequestHandler):
                 prepare_kwargs["asr_options"] = payload["asr_options"]
             if "subtitle_presentation" in payload:
                 prepare_kwargs["subtitle_presentation"] = payload["subtitle_presentation"]
+            if payload.get("transcript_only") is True:
+                prepare_kwargs["transcript_only"] = True
             model_id = str(payload.get("elevenlabs_model_id") or "").strip()
             if model_id:
                 prepare_kwargs["elevenlabs_model_id"] = model_id

@@ -71,10 +71,11 @@ class VocalSeparationWorker(QThread):
     finished = Signal(str, str, str)
     progress = Signal(int, str)
 
-    def __init__(self, audio_path, output_dir):
+    def __init__(self, audio_path, output_dir, *, source_video=""):
         super().__init__()
         self.audio_path = audio_path
         self.output_dir = output_dir
+        self.source_video = source_video
 
     def run(self):
         try:
@@ -82,6 +83,10 @@ class VocalSeparationWorker(QThread):
                 self.progress.emit(pct, msg)
 
             engine = EngineRuntime()
+            if self.source_video and not os.path.isfile(self.audio_path):
+                os.makedirs(os.path.dirname(self.audio_path), exist_ok=True)
+                if not engine.extract_audio(self.source_video, self.audio_path):
+                    raise RuntimeError("Could not extract source audio for Cleaner voice.")
             vocal_path, music_path = engine.separate_vocals(
                 self.audio_path, self.output_dir, on_progress=_on_progress
             )
@@ -116,13 +121,16 @@ class TranscriptionWorker(QThread):
     finished = Signal(list, str)
     progress = Signal(int, str)
 
-    def __init__(self, audio_path, model_path, language, engine_name: str = "whisper", *, asr_options=None):
+    def __init__(self, audio_path, model_path, language, engine_name: str = "whisper", *, asr_options=None,
+                 speaker_labels=False):
         super().__init__()
         self.audio_path = audio_path
         self.model_path = model_path
         self.language = language
         self.engine_name = str(engine_name or "whisper").strip().lower()
         self.asr_options = dict(asr_options) if isinstance(asr_options, dict) else asr_options
+        self.speaker_labels = bool(speaker_labels and self.engine_name == "assemblyai")
+        self.speaker_turns = []
 
     def run(self):
         try:
@@ -132,6 +140,11 @@ class TranscriptionWorker(QThread):
             engine = EngineRuntime()
             if self.engine_name == "capcut":
                 segments = engine.transcribe_audio_capcut(self.audio_path, language=self.language, on_progress=_on_progress)
+            elif self.engine_name == "assemblyai":
+                segments = engine.transcribe_audio_assemblyai(
+                    self.audio_path, language=self.language, on_progress=_on_progress,
+                    speaker_labels=self.speaker_labels, on_speaker_turns=self.speaker_turns.extend,
+                )
             elif self.engine_name == "sensevoice":
                 from runtime_paths import models_path
                 sensevoice_model_dir = models_path("sensevoice")
@@ -213,16 +226,21 @@ class AlternateRangeTranscriptionWorker(QThread):
                 from runtime_paths import models_path
                 sensevoice_model_dir = models_path("sensevoice")
                 segments = engine.transcribe_audio_sensevoice(temp_audio, sensevoice_model_dir, language=self.language)
-            elif self.engine_name == "capcut":
-                import tempfile
-                temp_audio = os.path.join(tempfile.gettempdir(), f"capcap_range_{int(self.start_time * 1000)}_{int(self.end_time * 1000)}.wav")
+            elif self.engine_name in {"capcut", "assemblyai"}:
+                from tempfile import NamedTemporaryFile
+
+                with NamedTemporaryFile(prefix="capcap_range_", suffix=".wav", delete=False) as audio_file:
+                    temp_audio = audio_file.name
                 ffmpeg = bin_path("ffmpeg", "ffmpeg.exe")
                 subprocess.run([
                     ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", str(self.start_time),
                     "-t", str(max(0.1, self.end_time - self.start_time)), "-i", self.video_path,
                     "-vn", "-ac", "1", "-ar", "16000", temp_audio,
                 ], check=True, **subprocess_hidden_kwargs())
-                segments = engine.transcribe_audio_capcut(temp_audio, language=self.language)
+                if self.engine_name == "assemblyai":
+                    segments = engine.transcribe_audio_assemblyai(temp_audio, language=self.language)
+                else:
+                    segments = engine.transcribe_audio_capcut(temp_audio, language=self.language)
             else:
                 try:
                     from asr_options import normalize_asr_options
@@ -629,6 +647,22 @@ class RuntimeAssetsWorker(QThread):
             self.finished.emit("", details or str(exc))
 
 
+class OmniVoiceProfileSyncWorker(QThread):
+    completed = Signal(str, int, str)
+
+    def __init__(self, base_url, parent=None):
+        super().__init__(parent)
+        self.base_url = base_url
+
+    def run(self):
+        from engines.omnivoice_api import sync_profiles
+
+        try:
+            self.completed.emit(self.base_url, len(sync_profiles(self.base_url)), "")
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.completed.emit(self.base_url, 0, str(exc))
+
+
 class ResourceDownloadWorker(QThread):
     finished = Signal(str, str)
     progress = Signal(int, str)
@@ -1022,6 +1056,7 @@ class PrepareWorkflowWorker(QThread):
         asr_options=None,
         subtitle_presentation=None,
         analyze_dialogue_context=None,
+        transcript_only=False,
     ):
         super().__init__()
         self.workspace_root = workspace_root
@@ -1038,6 +1073,7 @@ class PrepareWorkflowWorker(QThread):
         self.speaker_diarization = bool(speaker_diarization)
         self.speaker_diarization_num_speakers = int(speaker_diarization_num_speakers or -1)
         self.skip_translation = skip_translation
+        self.transcript_only = transcript_only
         self.prefetch_voice_name = prefetch_voice_name
         self.prefetch_voice_speed = float(prefetch_voice_speed or 1.0)
         self.remote_api_url = str(remote_api_url or "").strip()
@@ -1051,7 +1087,7 @@ class PrepareWorkflowWorker(QThread):
     def run(self):
         try:
             from runtime_profile import is_remote_profile
-            if str(self.transcription_engine or "whisper").strip().lower() in {"sensevoice", "capcut", "ocr"}:
+            if str(self.transcription_engine or "whisper").strip().lower() in {"sensevoice", "capcut", "ocr", "assemblyai"}:
                 asr_options = None
             else:
                 try:
@@ -1103,6 +1139,8 @@ class PrepareWorkflowWorker(QThread):
                         prepare_payload["elevenlabs_model_id"] = self.elevenlabs_model_id
                     if self.subtitle_presentation is not None:
                         prepare_payload["subtitle_presentation"] = self.subtitle_presentation
+                    if self.transcript_only:
+                        prepare_payload["transcript_only"] = True
                     response = remote_api_post(
                         "/v1/prepare",
                         prepare_payload,
@@ -1148,6 +1186,8 @@ class PrepareWorkflowWorker(QThread):
                 )
                 if self.elevenlabs_model_id:
                     workflow_kwargs["elevenlabs_model_id"] = self.elevenlabs_model_id
+                if self.transcript_only:
+                    workflow_kwargs["transcript_only"] = True
                 project_state = workflow.run(self.video_path, **workflow_kwargs)
                 state_path = os.path.join(project_state.project_root, "project.json")
                 self.finished.emit(state_path, "")
@@ -1234,7 +1274,7 @@ class VoiceOverWorker(QThread):
                 if uses_elevenlabs:
                     voice_payload["elevenlabs_model_id"] = self.elevenlabs_model_id
                     voice_payload["target_language"] = self.target_language
-                if any(name.startswith("omnivoice:") for name in selected_voice_names):
+                if any(name.startswith(("omnivoice:", "omnivoice_api:")) for name in selected_voice_names):
                     voice_payload["target_language"] = self.target_language
                 response = remote_api_post(
                     "/v1/voice",
@@ -1267,7 +1307,7 @@ class VoiceOverWorker(QThread):
                 if uses_elevenlabs:
                     workflow_kwargs["elevenlabs_model_id"] = self.elevenlabs_model_id
                     workflow_kwargs["target_language"] = self.target_language
-                if any(name.startswith("omnivoice:") for name in selected_voice_names):
+                if any(name.startswith(("omnivoice:", "omnivoice_api:")) for name in selected_voice_names):
                     workflow_kwargs["target_language"] = self.target_language
                 result = workflow.run(**workflow_kwargs)
             if self._is_cancelled:
@@ -1443,7 +1483,7 @@ class SegmentAudioPreviewWorker(QThread):
                 provider_speed=provider_speed,
                 normalizer_signature=_normalizer_signature(self.normalizer_dictionary),
                 model_id=model_id,
-                language_code=language_code if v_provider in {"elevenlabs", "omnivoice"} else None,
+                language_code=language_code if v_provider in {"elevenlabs", "omnivoice", "omnivoice_api"} else None,
             )
             base_wav_path = os.path.join(cache_temp_dir, f"seg_{self.index:04d}_{cache_key[:16]}_base.wav")
             staging_wav_path = base_wav_path
@@ -1462,7 +1502,7 @@ class SegmentAudioPreviewWorker(QThread):
                 tmp_dir=cache_temp_dir,
                 normalizer_dictionary=self.normalizer_dictionary,
             )
-            if v_provider == "omnivoice":
+            if v_provider in {"omnivoice", "omnivoice_api"}:
                 synthesize_kwargs["language_code"] = language_code
             if is_elevenlabs:
                 synthesize_kwargs["language_code"] = language_code
@@ -1549,6 +1589,9 @@ class VoiceSamplePreviewWorker(QThread):
             if v_provider == "omnivoice":
                 from engines.omnivoice_tts import voice_fingerprint
                 cache_seed += f"|omnivoice={voice_fingerprint(self.voice_name)}|language={language_code or ''}"
+            if v_provider == "omnivoice_api":
+                from engines.omnivoice_api import voice_fingerprint
+                cache_seed += f"|omnivoice-api={voice_fingerprint(self.voice_name)}|language={language_code or ''}"
             cache_seed = cache_seed.encode("utf-8", errors="replace")
             cache_key = hashlib.sha1(cache_seed).hexdigest()[:16]
             wav_path = os.path.join(temp_dir, f"voice_sample_{cache_key}.wav")
@@ -1575,7 +1618,7 @@ class VoiceSamplePreviewWorker(QThread):
                 on_progress=self.progress.emit,
                 normalizer_dictionary=self.normalizer_dictionary,
             )
-            if v_provider == "omnivoice":
+            if v_provider in {"omnivoice", "omnivoice_api"}:
                 synthesize_kwargs["language_code"] = language_code
             if is_elevenlabs:
                 synthesize_kwargs["language_code"] = language_code

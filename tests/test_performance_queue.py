@@ -287,11 +287,22 @@ class PerformanceQueueTests(unittest.TestCase):
         state.set_artifact("voice_vi",str(voice));state.set_step_status("generate_tts","done")
         self.service.save_project(state)
         config["prepare"]["mode"]="both"
-        with patch.object(WorkflowRuntime,"run_prepare",side_effect=AssertionError("Export must not prepare/transcribe/translate")), \
-             patch.object(WorkflowRuntime,"run_voice",side_effect=AssertionError("Export must reuse TTS")):
-            exported=run_job(str(self.root),str(video),config,lambda *_:None,task="export")
-        self.assertTrue(Path(exported["output"]).is_file())
-        self.assertEqual(exported["status"],"completed")
+        for quality, expected in (("economy", (16000, 1)), ("high", (48000, 2))):
+            with self.subTest(quality=quality):
+                state = self.service.load_project(result["project"])
+                state.set_setting("export_audio_quality", quality)
+                self.service.save_project(state)
+                with patch.object(WorkflowRuntime,"run_prepare",side_effect=AssertionError("Export must not prepare/transcribe/translate")), \
+                     patch.object(WorkflowRuntime,"run_voice",side_effect=AssertionError("Export must reuse TTS")):
+                    exported=run_job(str(self.root),str(video),config,lambda *_:None,task="export")
+                self.assertTrue(Path(exported["output"]).is_file())
+                self.assertEqual(exported["status"],"completed")
+                probe = subprocess.run([
+                    bin_path("ffmpeg", "ffprobe.exe"), "-v", "error", "-select_streams", "a:0",
+                    "-show_entries", "stream=sample_rate,channels", "-of", "json", exported["output"],
+                ], check=True, capture_output=True, **subprocess_hidden_kwargs())
+                stream, = json.loads(probe.stdout)["streams"]
+                self.assertEqual((int(stream["sample_rate"]), stream["channels"]), expected)
 
     def test_stop_after_current_also_works_without_rendering(self):
         video=self.source();config=self.config(video);self.profile(video,config)

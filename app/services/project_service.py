@@ -317,6 +317,12 @@ class ProjectService:
             from engines.omnivoice_tts import voice_fingerprint
             payload["omnivoice"] = {name: voice_fingerprint(name) for name in omni_voices}
             payload["omnivoice_language"] = str(language_code or "").lower()
+        studio_voices = [name for name in voice_names if name.startswith("omnivoice_api:")]
+        if studio_voices:
+            from engines.omnivoice_api import voice_fingerprint
+
+            payload["omnivoice_api"] = {name: voice_fingerprint(name) for name in studio_voices}
+            payload["omnivoice_api_language"] = str(language_code or "").lower()
         if any(self._is_elevenlabs_voice(name) for name in voice_names if name):
             if model_id:
                 payload["elevenlabs_model_id"] = str(model_id).strip()
@@ -390,3 +396,24 @@ class ProjectService:
                 "audio_handling_mode": str(audio_handling_mode or "fast").strip().lower(),
             }
         )
+
+    def build_assemblyai_transcription_signature(self, audio_path, *, source_language, audio_handling_mode,
+                                                 speaker_labels=False):
+        from engines.assemblyai_adapter import CACHE_VERSION, SPEECH_MODELS
+
+        mode = f"{audio_handling_mode}|assemblyai-cues-v{CACHE_VERSION}|speech-timing-v1"
+        if speaker_labels:
+            mode += "|speaker-labels-v1"
+        return self.build_transcription_signature(
+            audio_path,
+            whisper_model=",".join(SPEECH_MODELS),
+            source_language=source_language,
+            audio_handling_mode=mode,
+        )
+
+    def save_assemblyai_speaker_turns(self, state, turns, transcription_signature):
+        state.set_setting("speaker_diarization_signature", transcription_signature if turns else "")
+        if turns:
+            self.save_json_artifact(state, "speaker_diarization", "analysis/speaker_diarization_assemblyai.json", turns)
+        else:
+            state.artifacts.pop("speaker_diarization", None)

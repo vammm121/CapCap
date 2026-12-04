@@ -14,7 +14,9 @@ from runtime_paths import models_path
 from ui.i18n import t
 from utils.capcut_notice import watch_capcut_selection
 from utils.file_dialog_utils import open_folder as open_folder_impl
-from utils.settings_utils import get_asr_filter_settings, persist_asr_filter_settings
+from utils.settings_utils import (
+    assemblyai_key_for_settings, get_asr_filter_settings, persist_asr_filter_settings, save_assemblyai_key,
+)
 from worker_adapters.elevenlabs_workers import ElevenLabsSettingsSyncWorker
 
 from .capcut_settings import build_capcut_stt_settings, build_capcut_tts_settings
@@ -192,6 +194,7 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
     engine_combo.addItem("Audio (SenseVoice) - Speed", "sensevoice")
     engine_combo.addItem("Audio (Whisper) - Quality", "whisper")
     engine_combo.addItem("CapCut API (Beta)", "capcut")
+    engine_combo.addItem(t("AssemblyAI (Cloud)"), "assemblyai")
     engine_combo.addItem("Video (OCR)", "ocr")
     watch_capcut_selection(engine_combo)
     source_language = gui.get_source_language_code() if hasattr(gui, "get_source_language_code") else "auto"
@@ -430,6 +433,25 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
     capcut_stt_widget.setVisible(current_engine == "capcut")
     trans_layout.addWidget(capcut_stt_widget)
 
+    assemblyai_widget = QWidget(trans_content)
+    assemblyai_layout = QVBoxLayout(assemblyai_widget)
+    assemblyai_layout.setContentsMargins(0, 0, 0, 0)
+    assemblyai_label = QLabel(t("AssemblyAI API key"), assemblyai_widget)
+    assemblyai_key_edit = QLineEdit(assemblyai_widget)
+    assemblyai_key_edit.setObjectName("assemblyai_api_key_edit")
+    assemblyai_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+    previous_assemblyai_key = assemblyai_key_for_settings(gui.settings)
+    assemblyai_key_edit.setText(previous_assemblyai_key)
+    assemblyai_label.setBuddy(assemblyai_key_edit)
+    assemblyai_hint = QLabel(t(
+        "Audio is sent to AssemblyAI over the internet. Your AssemblyAI account may be charged."
+    ), assemblyai_widget)
+    assemblyai_hint.setWordWrap(True)
+    assemblyai_layout.addWidget(assemblyai_label)
+    assemblyai_layout.addWidget(assemblyai_key_edit)
+    assemblyai_layout.addWidget(assemblyai_hint)
+    trans_layout.addWidget(assemblyai_widget)
+
     def update_engine_fields():
         engine_val = engine_combo.currentData()
         is_ocr = engine_val == "ocr"
@@ -446,6 +468,7 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
         sampling_label.setVisible(is_ocr)
         sampling_combo.setVisible(is_ocr)
         capcut_stt_widget.setVisible(is_capcut_engine)
+        assemblyai_widget.setVisible(engine_val == "assemblyai")
 
     engine_combo.currentIndexChanged.connect(update_engine_fields)
     update_engine_fields()
@@ -723,21 +746,21 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
     cancel_btn.clicked.connect(dialog.reject)
     save_btn.clicked.connect(dialog.accept)
 
-    # The subtitle is a top-level overlay above MPV's native surface.
-    # Hide it for this modal dialog so it cannot paint over Settings.
-    subtitle_item = getattr(getattr(gui, "video_view", None), "subtitle_item", None)
-    text_overlay = getattr(getattr(gui, "video_view", None), "text_overlay", None)
-    subtitle_was_visible = bool(subtitle_item is not None and subtitle_item.isVisible())
-    if subtitle_item is not None:
-        subtitle_item.set_suppressed(True)
-    if text_overlay is not None:
-        text_overlay.set_suppressed(True)
+    # MPV's top-level overlays can paint over the dialog. The compatible
+    # preview's scene items are already stacked below it.
+    video_view = getattr(gui, "video_view", None)
+    subtitle_item = getattr(video_view, "subtitle_item", None)
+    overlays = [
+        overlay for overlay in (subtitle_item, getattr(video_view, "text_overlay", None))
+        if callable(getattr(overlay, "set_suppressed", None))
+    ]
+    subtitle_was_visible = subtitle_item in overlays and subtitle_item.isVisible()
+    for overlay in overlays:
+        overlay.set_suppressed(True)
     dialog_result = dialog.exec()
     if dialog_result != QDialog.Accepted:
-        if subtitle_item is not None:
-            subtitle_item.set_suppressed(False)
-        if text_overlay is not None:
-            text_overlay.set_suppressed(False)
+        for overlay in overlays:
+            overlay.set_suppressed(False)
         if subtitle_was_visible and not getattr(gui, "_preview_video_has_burned_subtitles", False):
             QTimer.singleShot(0, gui.sync_live_subtitle_preview)
         return
@@ -745,6 +768,9 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
     # Save Logic
     new_whisper = str(whisper_combo.currentData() or "small").strip().lower()
     new_engine = str(engine_combo.currentData() or "sensevoice").strip().lower()
+    new_assemblyai_key = assemblyai_key_edit.text().strip()
+    if new_assemblyai_key != previous_assemblyai_key or assemblyai_key_edit.isModified():
+        save_assemblyai_key(gui.settings, new_assemblyai_key)
     new_ocr_backend = str(ocr_backend_combo.currentData() or "rapidocr").strip().lower()
     new_ocr_region = str(region_combo.currentData() or "bottom").strip().lower()
     new_ocr_sampling_fps = str(sampling_combo.currentData() or "auto").strip().lower()
@@ -957,9 +983,7 @@ def show_model_settings_dialog(gui, *, remote_mode: bool):
     gui.save_user_settings()
     gui._update_ocr_overlay()
     QMessageBox.information(gui, t("Success"), t("Settings saved and updated!"))
-    if subtitle_item is not None:
-        subtitle_item.set_suppressed(False)
-    if text_overlay is not None:
-        text_overlay.set_suppressed(False)
+    for overlay in overlays:
+        overlay.set_suppressed(False)
     if subtitle_was_visible and not getattr(gui, "_preview_video_has_burned_subtitles", False):
         QTimer.singleShot(0, gui.sync_live_subtitle_preview)

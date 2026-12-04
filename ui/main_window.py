@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
                              QFrame, QProgressBar, QMessageBox,
                              QScrollArea,
                              QColorDialog, QTabWidget, QDialog, QSizePolicy, QInputDialog, QLayout)
-from PySide6.QtCore import Qt, QUrl, QTimer, QSettings, QEvent, Signal, QSignalBlocker, QPoint, QRect, QSize
+from PySide6.QtCore import Qt, QUrl, QTimer, QSettings, QEvent, Signal, Slot, QSignalBlocker, QPoint, QRect, QSize
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QIcon, QImage, QKeySequence, QPixmap, QShortcut, QTextCursor
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 
@@ -32,9 +32,10 @@ from language_support import (
     SOURCE_LANGUAGES, SENSEVOICE_LANGUAGES, VOICE_PREVIEW_TEXT, available_voice_engines,
     voice_matches_language, elevenlabs_supports_language,
 )
+from app.engines.assemblyai_adapter import MISSING_KEY as ASSEMBLYAI_MISSING_KEY, api_key as assemblyai_api_key
 from services import GUIProjectBridge, ProjectService, ResourceDownloadService, VoiceCatalogService
 from services.gui_project_bridge import mark_tts_skipped, uses_original_subtitles
-from audio_output import normalize_audio_quality
+from audio_output import normalize_audio_quality, resolve_clean_background
 from utils.capcut_notice import watch_capcut_selection
 from controllers import PipelineController, PreviewController, SubtitleController
 from helpers import (
@@ -105,7 +106,7 @@ from views.model_settings_dialog import (
 from widgets.progress_dialog import BackgroundableProgressDialog
 from widgets.spin_boxes import ReliableDoubleSpinBox
 from widgets.subtitle_editor_dialog import SubtitleEditorDialog
-from runtime_paths import app_path, asset_path, bundle_root, models_path, workspace_root
+from runtime_paths import app_path, asset_path, bin_path, bundle_root, models_path, workspace_root
 from runtime_profile import is_remote_profile
 from worker_adapters import (
     ExtractionWorker,
@@ -238,6 +239,7 @@ class VideoTranslatorGUI(QMainWindow):
         self._desired_timeline_thumbnail_request = None
         self._retiring_workers = []
         self._elevenlabs_sync_worker = None
+        self._omnivoice_api_sync_worker = None
         self._voice_catalog_elevenlabs_key = ""
         self._pending_timeline_waveform_refresh = False
         self._pending_timeline_thumbnail_refresh = False
@@ -832,7 +834,7 @@ class VideoTranslatorGUI(QMainWindow):
             return entry_id
         if provider == "edge":
             return f"edge:{provider_voice or 'vi-VN-HoaiMyNeural'}"
-        if provider in ("vieneu", "capcut", "elevenlabs", "omnivoice"):
+        if provider in ("vieneu", "capcut", "elevenlabs", "omnivoice", "omnivoice_api"):
             return entry_id
         return ""
 
@@ -842,6 +844,8 @@ class VideoTranslatorGUI(QMainWindow):
             return "Piper"
         if provider_key == "omnivoice":
             return "OmniVoice"
+        if provider_key == "omnivoice_api":
+            return "OmniVoice Studio"
         if provider_key == "vieneu":
             return "VieNeu"
         if provider_key == "capcut":
@@ -878,6 +882,11 @@ class VideoTranslatorGUI(QMainWindow):
             item_value = str(combo.itemData(index) or "").strip()
             item_entry_id = str(combo.itemData(index, self.VOICE_ENTRY_ID_ROLE) or "").strip()
             if item_value == target or item_entry_id == target:
+                if target.startswith("omnivoice_api:"):
+                    model_item = getattr(combo.model(), "item", None)
+                    item = model_item(index) if model_item else None
+                    if item is not None and not item.isEnabled():
+                        return
                 combo.setCurrentIndex(index)
                 return
 
@@ -888,14 +897,25 @@ class VideoTranslatorGUI(QMainWindow):
         if not hasattr(self, "voice_preview_meta_label"):
             return
         total_entries = len(self.voice_catalog_entries or [])
+        engine = self._current_voice_engine_key()
         if hasattr(self, "preview_voice_btn"):
             self.preview_voice_btn.setVisible(True)
-            self.preview_voice_btn.setEnabled(total_entries > 0)
+            self.preview_voice_btn.setEnabled(total_entries > 0 and VideoTranslatorGUI._voice_generation_selection_ready(self))
+        if engine == "omnivoice_api":
+            if self.get_active_voice_name():
+                message = "Choose a Studio profile and click Preview voice to generate a test clip."
+            elif total_entries:
+                message = "No Studio profile matches the output language."
+            else:
+                message = "Load profiles from OmniVoice Studio and choose one that matches the output language."
+            self.voice_preview_meta_label.setText(t(message))
+            self.voice_preview_meta_label.show()
+            return
         if total_entries <= 0:
             self.voice_preview_meta_label.setText(t("No matching voice is available. Download a voice model or configure an API provider in Settings."))
             self.voice_preview_meta_label.show()
             return
-        if self._current_voice_engine_key() == "elevenlabs" and not elevenlabs_supports_language(
+        if engine == "elevenlabs" and not elevenlabs_supports_language(
             os.getenv("ELEVENLABS_MODEL", "eleven_turbo_v2_5"), self.get_target_language_code()
         ):
             self.voice_preview_meta_label.setText(t("This ElevenLabs model does not support the output language. Select Eleven v3 in Settings for Thai."))
@@ -912,7 +932,7 @@ class VideoTranslatorGUI(QMainWindow):
         key = str(combo.currentData() or "piper").strip().lower() or "piper"
         if key in ("fast", "piper"):
             return "piper"
-        if key not in ("vieneu", "capcut", "elevenlabs", "omnivoice"):
+        if key not in ("vieneu", "capcut", "elevenlabs", "omnivoice", "omnivoice_api"):
             return "piper"
         return key
 
@@ -921,11 +941,11 @@ class VideoTranslatorGUI(QMainWindow):
         state = getattr(self, "current_project_state", None)
         settings = getattr(state, "settings", {}) if state is not None else {}
         value = str(settings.get("transcription_engine", "") or "").strip().lower()
-        if value in {"whisper", "sensevoice", "ocr", "capcut"}:
+        if value in {"whisper", "sensevoice", "ocr", "capcut", "assemblyai"}:
             return VideoTranslatorGUI._compatible_transcription_engine(self, value)
         settings_obj = getattr(self, "settings", None)
         saved_default = str(settings_obj.value("default_transcription_engine", "") or "").strip().lower() if settings_obj is not None else ""
-        if saved_default in {"whisper", "sensevoice", "ocr", "capcut"}:
+        if saved_default in {"whisper", "sensevoice", "ocr", "capcut", "assemblyai"}:
             return VideoTranslatorGUI._compatible_transcription_engine(self, saved_default)
         return VideoTranslatorGUI._compatible_transcription_engine(self, _default_asr_engine())
 
@@ -945,11 +965,12 @@ class VideoTranslatorGUI(QMainWindow):
         previous = combo.currentData()
         if hasattr(self, "omnivoice_quality_panel"):
             self.omnivoice_quality_panel.setVisible(previous == "omnivoice")
+        VideoTranslatorGUI._show_studio_voice_controls(self, previous)
         choices = available_voice_engines(
             self.get_target_language_code(), getattr(self, "voice_catalog_entries_all", [])
         )
         if is_remote_profile():
-            choices = [(label, key) for label, key in choices if key != "omnivoice"]
+            choices = [(label, key) for label, key in choices if key not in {"omnivoice", "omnivoice_api"}]
         old_choices = [combo.itemData(i) for i in range(combo.count())]
         if old_choices == [key for _, key in choices]:
             return
@@ -969,11 +990,19 @@ class VideoTranslatorGUI(QMainWindow):
             self.log(t("Voice engine changed to match the output language: {engine}", engine=combo.currentText()))
         if hasattr(self, "create_voice_clone_btn"):
             self.create_voice_clone_btn.setVisible(engine in ("vieneu", "omnivoice"))
+        VideoTranslatorGUI._show_studio_voice_controls(self, engine)
+
+    def _show_studio_voice_controls(self, engine):
+        if hasattr(self, "omnivoice_api_connection_panel"):
+            studio = engine == "omnivoice_api"
+            self.omnivoice_api_connection_panel.setVisible(studio)
+            self.voice_gender_label.setVisible(not studio)
+            self.voice_gender_combo.setVisible(not studio)
 
     def set_project_transcription_engine(self, engine: str) -> None:
         """Apply a project-local source choice and clear incompatible range state."""
         engine = str(engine or "").strip().lower()
-        if engine not in {"whisper", "sensevoice", "ocr", "capcut"}:
+        if engine not in {"whisper", "sensevoice", "ocr", "capcut", "assemblyai"}:
             engine = _default_asr_engine()
         previous = self.get_transcription_engine()
         settings_obj = getattr(self, "settings", None)
@@ -1026,6 +1055,14 @@ class VideoTranslatorGUI(QMainWindow):
 
     def _resolve_active_voice_name(self, *, persist_new_clone: bool = False) -> str:
         target_language = self.get_target_language_code()
+        current_engine = self._current_voice_engine_key()
+        if current_engine == "omnivoice_api":
+            combo = getattr(self, "free_voice_combo", None)
+            voice = str(combo.currentData() or "") if combo is not None else ""
+            entry = getattr(self, "voice_catalog_map", {}).get(voice)
+            if voice.startswith("omnivoice_api:") and entry and voice_matches_language(entry, target_language):
+                return voice
+            return ""
         if target_language != "vi":
             if hasattr(self, "free_voice_combo") and self.free_voice_combo.count() > 0:
                 current_val = str(self.free_voice_combo.currentData() or "").strip()
@@ -1056,9 +1093,8 @@ class VideoTranslatorGUI(QMainWindow):
         # silently fall back to a voice outside the user's selected filter.
         combo_has_items = bool(hasattr(self, "free_voice_combo") and self.free_voice_combo.count())
         target_language = self.get_target_language_code()
-        current_engine = self._current_voice_engine_key()
         if current_engine == "omnivoice":
-            return ""  # No fallback to an automatic voice when clone selection is empty.
+            return ""
         if current_engine == "vieneu":
             if hasattr(self, "free_voice_combo") and self.free_voice_combo.count() > 0:
                 fallback_value = str(self.free_voice_combo.itemData(0) or "").strip()
@@ -1141,13 +1177,14 @@ class VideoTranslatorGUI(QMainWindow):
         self._voiceover_force_refresh = True
 
     def on_voice_engine_changed(self, *args):
+        engine = self._current_voice_engine_key()
         if hasattr(self, "omnivoice_quality_panel"):
-            self.omnivoice_quality_panel.setVisible(self._current_voice_engine_key() == "omnivoice")
+            self.omnivoice_quality_panel.setVisible(engine == "omnivoice")
+        VideoTranslatorGUI._show_studio_voice_controls(self, engine)
         self._voiceover_force_refresh = True
         if not getattr(self, "voice_catalog_entries_all", None):
             self.load_voice_preview_catalog()
             return
-        engine = self._current_voice_engine_key()
         if hasattr(self, "voice_selector_label"):
             self.voice_selector_label.setText(t("Voice model"))
         if hasattr(self, "create_voice_clone_btn"):
@@ -1156,6 +1193,58 @@ class VideoTranslatorGUI(QMainWindow):
         self._update_voice_preview_meta()
         if hasattr(self, "refresh_detected_speakers_section"):
             self.refresh_detected_speakers_section()
+
+    def sync_omnivoice_api_profiles(self):
+        from engines.omnivoice_api import normalize_studio_url
+        from worker_adapters.processing_workers import OmniVoiceProfileSyncWorker
+
+        if self._omnivoice_api_sync_worker is not None:
+            return
+        if VideoTranslatorGUI._omnivoice_quality_busy(self):
+            self.omnivoice_api_status_label.setText(t("Wait for the current voice operation before changing Studio."))
+            return
+        address_edit = self.omnivoice_studio_url_edit
+        try:
+            url = normalize_studio_url(address_edit.text())
+        except ValueError as exc:
+            self.omnivoice_api_status_label.setText(t(str(exc)))
+            return
+        button = self.omnivoice_api_sync_btn
+        button.setEnabled(False)
+        address_edit.setEnabled(False)
+        self.omnivoice_api_status_label.setText(t("Loading profiles from {url}…", url=url))
+        worker = OmniVoiceProfileSyncWorker(url, self)
+        self._omnivoice_api_sync_worker = worker
+        worker.completed.connect(self._on_omnivoice_api_profiles_loaded)
+
+        def finished():
+            if self._omnivoice_api_sync_worker is worker:
+                self._omnivoice_api_sync_worker = None
+                button.setEnabled(True)
+                address_edit.setEnabled(True)
+
+        worker.finished.connect(finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_omnivoice_api_profiles_loaded(self, url, count, error):
+        from engines.omnivoice_api import studio_url
+        from utils.settings_utils import save_omnivoice_studio_url
+
+        status = self.omnivoice_api_status_label
+        if error:
+            status.setText(t("Could not load profiles from {url}. Still using {active}. {error}",
+                             url=url, active=studio_url(), error=t(error)))
+            return
+        if url != studio_url() and VideoTranslatorGUI._omnivoice_quality_busy(self):
+            status.setText(t("Wait for the current voice operation before changing Studio."))
+            return
+        save_omnivoice_studio_url(self.settings, url)
+        self.omnivoice_studio_url_edit.setText(url)
+        self.load_voice_preview_catalog()
+        self.refresh_ui_state()
+        status.setText(t("Loaded {count} voice profiles from {url}.", count=count, url=url))
+        self.log(status.text())
 
     def load_voice_preview_catalog(self):
         self._auto_sync_piper_voices_to_catalog()
@@ -1552,6 +1641,7 @@ class VideoTranslatorGUI(QMainWindow):
         self.voice_catalog_entries = []
         target_language = self.get_target_language_code()
         current_engine = self._current_voice_engine_key()
+        studio = current_engine == "omnivoice_api"
         for entry in (self.voice_catalog_entries_all or []):
             if not entry or not isinstance(entry, dict):
                 continue
@@ -1564,8 +1654,8 @@ class VideoTranslatorGUI(QMainWindow):
             elif current_engine == "capcut":
                 if provider != "capcut":
                     continue
-            elif current_engine == "omnivoice":
-                if provider != "omnivoice":
+            elif current_engine in ("omnivoice", "omnivoice_api"):
+                if provider != current_engine:
                     continue
             elif current_engine == "elevenlabs":
                 if provider != "elevenlabs":
@@ -1573,8 +1663,7 @@ class VideoTranslatorGUI(QMainWindow):
             else:
                 if provider not in {"piper", "edge"}:
                     continue
-            entry_language = str(entry.get("language", "")).strip().lower().split("-", 1)[0]
-            if not voice_matches_language(entry, target_language):
+            if not studio and not voice_matches_language(entry, target_language):
                 continue
             self.voice_catalog_entries.append(entry)
         self.voice_catalog_entries.sort(key=self._voice_entry_sort_key)
@@ -1582,7 +1671,7 @@ class VideoTranslatorGUI(QMainWindow):
         if not hasattr(self, "free_voice_combo"):
             return
 
-        selected_gender = self._selected_voice_gender()
+        selected_gender = "" if studio else self._selected_voice_gender()
         previous_free = str(self.free_voice_combo.currentData() or "")
 
         self.free_voice_combo.clear()
@@ -1591,6 +1680,11 @@ class VideoTranslatorGUI(QMainWindow):
             if selected_gender in ("male", "female") and entry_gender not in (selected_gender, "any", ""):
                 continue
             item_label = str(entry.get("name", entry.get("id", "Voice")))
+            wrong_language = studio and not voice_matches_language(entry, target_language)
+            if wrong_language:
+                language = str(entry.get("language") or "")
+                language_label = next((t(label) for label, code in SOURCE_LANGUAGES if code == language), language)
+                item_label = t("{name} ({language}, different output language)", name=item_label, language=language_label)
             if entry.get("provider") == "elevenlabs":
                 base_name = str(entry.get("raw_name") or entry.get("name", "")).split(" 🔒")[0].split(" [")[0].strip()
                 v_type = str(entry.get("voice_type") or entry.get("category") or "").strip().lower()
@@ -1619,7 +1713,7 @@ class VideoTranslatorGUI(QMainWindow):
             index = self.free_voice_combo.count() - 1
             self.free_voice_combo.setItemData(index, entry.get("id", ""), self.VOICE_ENTRY_ID_ROLE)
             # Disable restricted voices in the combobox dropdown model
-            if entry.get("provider") == "elevenlabs" and not entry.get("is_usable_for_api", True):
+            if wrong_language or (entry.get("provider") == "elevenlabs" and not entry.get("is_usable_for_api", True)):
                 cb_model = self.free_voice_combo.model()
                 if cb_model is not None and hasattr(cb_model, "item"):
                     q_item = cb_model.item(index)
@@ -1635,6 +1729,8 @@ class VideoTranslatorGUI(QMainWindow):
                 return item is None or item.isEnabled()
             return True
 
+        if studio:
+            self.free_voice_combo.setCurrentIndex(-1)
         # Select first enabled voice by default
         for i in range(self.free_voice_combo.count()):
             if _is_item_enabled(i):
@@ -1682,6 +1778,8 @@ class VideoTranslatorGUI(QMainWindow):
         self.on_voice_tier_changed()
         self._update_voice_preview_meta()
         self.refresh_detected_speakers_section()
+        if hasattr(self, "_generate_tts_action"):
+            self.update_workflow_stage_badges()
 
     def on_voice_gender_changed(self):
         self.refresh_voice_catalog_combos()
@@ -1751,6 +1849,9 @@ class VideoTranslatorGUI(QMainWindow):
 
     def get_active_voice_name(self) -> str:
         return self._resolve_active_voice_name(persist_new_clone=False)
+
+    def _voice_generation_selection_ready(self) -> bool:
+        return self._current_voice_engine_key() != "omnivoice_api" or bool(self.get_active_voice_name())
 
     @staticmethod
     def _speaker_sort_key(speaker: str) -> tuple[int, str]:
@@ -1908,8 +2009,8 @@ class VideoTranslatorGUI(QMainWindow):
                 elif wanted_engine == "edge":
                     if provider != "edge" and value != assigned:
                         continue
-                elif wanted_engine == "omnivoice":
-                    if provider != "omnivoice" and value != assigned:
+                elif wanted_engine in ("omnivoice", "omnivoice_api"):
+                    if provider != wanted_engine and value != assigned:
                         continue
                 elif wanted_engine == "elevenlabs":
                     if provider != "elevenlabs" and value != assigned:
@@ -2246,13 +2347,17 @@ class VideoTranslatorGUI(QMainWindow):
     def open_normalizer_dict_dialog(self):
         show_normalizer_dict_dialog(self)
 
-    def _missing_resource_entries(self, *, include_whisper: bool = False, include_voice: bool = False, include_ocr: bool = False, validate_pipeline_runtime: bool = False, voice_name: str | list[str] | set[str] | None = None) -> list[tuple[str, str]]:
+    def _missing_resource_entries(
+        self, *, include_whisper: bool = False, include_voice: bool = False, include_ocr: bool = False,
+        validate_pipeline_runtime: bool = False, voice_name: str | list[str] | set[str] | None = None,
+        transcription_engine: str | None = None,
+    ) -> list[tuple[str, str]]:
         service = self._resource_service()
         missing: list[tuple[str, str]] = []
 
         if include_whisper and not is_remote_profile():
-            engine = self.get_transcription_engine()
-            if engine == "capcut":
+            engine = transcription_engine or self.get_transcription_engine()
+            if engine in {"capcut", "assemblyai"}:
                 pass
             elif engine == "sensevoice":
                 missing.extend(service.validate_sensevoice_runtime())
@@ -2291,6 +2396,7 @@ class VideoTranslatorGUI(QMainWindow):
                     and not str(v).startswith("vieneu_clone:")
                     and not str(v).startswith("capcut:")
                     and not str(v).startswith("elevenlabs:")
+                    and not str(v).startswith("omnivoice_api:")
                 ):
                     resource_id = f"voice:{v}"
                     if not service.is_resource_installed(resource_id):
@@ -2316,13 +2422,18 @@ class VideoTranslatorGUI(QMainWindow):
             deduped.append(item)
         return deduped
 
-    def ensure_required_resources(self, action_label: str, *, include_whisper: bool = False, include_voice: bool = False, include_ocr: bool = False, validate_pipeline_runtime: bool = False, voice_name: str | list[str] | set[str] | None = None) -> bool:
+    def ensure_required_resources(
+        self, action_label: str, *, include_whisper: bool = False, include_voice: bool = False,
+        include_ocr: bool = False, validate_pipeline_runtime: bool = False,
+        voice_name: str | list[str] | set[str] | None = None, transcription_engine: str | None = None,
+    ) -> bool:
         missing = self._missing_resource_entries(
             include_whisper=include_whisper,
             include_voice=include_voice,
             include_ocr=include_ocr,
             validate_pipeline_runtime=validate_pipeline_runtime,
             voice_name=voice_name,
+            transcription_engine=transcription_engine,
         )
         if not missing:
             return True
@@ -4260,11 +4371,19 @@ class VideoTranslatorGUI(QMainWindow):
             translated=True,
         )
 
-    def persist_transcription_project_data(self, raw_segments, srt_path=""):
+    def persist_transcription_project_data(self, raw_segments, srt_path="", *, transcription_signature=None,
+                                           speaker_turns=None):
         state = self.ensure_current_project()
         if not state:
             return
+        if transcription_signature is not None:
+            state.set_setting("transcript_imported", False)
+            state.set_setting("ocr_transcription_signature", "")
+            state.set_setting("transcription_signature", transcription_signature)
         self.current_segment_models = self.project_bridge.persist_transcription(state, raw_segments, srt_path)
+        if transcription_signature is not None:
+            self.project_service.save_assemblyai_speaker_turns(state, speaker_turns, transcription_signature)
+            self.project_service.save_project(state)
 
     def persist_translation_project_data(self, translated_segments, srt_path=""):
         state = self.ensure_current_project()
@@ -4572,9 +4691,9 @@ class VideoTranslatorGUI(QMainWindow):
         # without a value start from the normal default instead of inheriting
         settings_obj = getattr(self, "settings", None)
         saved_default_engine = str(settings_obj.value("default_transcription_engine", "") or "").strip().lower() if settings_obj is not None else ""
-        fallback_engine = saved_default_engine if saved_default_engine in {"whisper", "sensevoice", "ocr", "capcut"} else _default_asr_engine()
+        fallback_engine = saved_default_engine if saved_default_engine in {"whisper", "sensevoice", "ocr", "capcut", "assemblyai"} else _default_asr_engine()
         project_engine = str(getattr(state, "settings", {}).get("transcription_engine", "") or "").strip().lower()
-        os.environ["TRANSCRIPTION_ENGINE"] = project_engine if project_engine in {"whisper", "sensevoice", "ocr", "capcut"} else fallback_engine
+        os.environ["TRANSCRIPTION_ENGINE"] = project_engine if project_engine in {"whisper", "sensevoice", "ocr", "capcut", "assemblyai"} else fallback_engine
         audio_handling_mode = str(getattr(state, "settings", {}).get("audio_handling_mode", "") or "").strip().lower()
         if hasattr(self, "export_audio_quality_combo"):
             combo = self.export_audio_quality_combo
@@ -5624,29 +5743,15 @@ class VideoTranslatorGUI(QMainWindow):
     def is_speaker_diarization_enabled(self) -> bool:
         engine = self.get_transcription_engine()
         return bool(
-            engine != "ocr"
+            engine == "assemblyai"
             and hasattr(self, "speaker_diarization_cb")
             and self.speaker_diarization_cb.isChecked()
         )
 
     def update_speaker_diarization_availability(self) -> None:
-        checkbox = getattr(self, "speaker_diarization_cb", None)
-        hint = getattr(self, "speaker_diarization_hint_label", None)
-        card = getattr(self, "speaker_diarization_card", None)
-        if checkbox is None:
-            return
-        engine = self.get_transcription_engine()
-        available = engine != "ocr"
-        checkbox.setEnabled(available)
-        checkbox.setVisible(available)
-        if card is not None:
-            card.setVisible(available)
-        if hint is not None:
-            hint.setVisible(available)
-        checkbox.setToolTip(
-            t("Automatically detect speakers offline with Nemotron-3. Available for audio transcription only.")
-            if available else t("Speaker diarization is unavailable when Video (OCR) is selected.")
-        )
+        controller = getattr(self, "character_controller", None)
+        if controller is not None:
+            controller.refresh()
 
     def get_source_language_code(self):
         if not hasattr(self, "lang_whisper_combo"):
@@ -6081,6 +6186,8 @@ class VideoTranslatorGUI(QMainWindow):
             return "Whisper"
         elif engine == "capcut":
             return "CapCut"
+        elif engine == "assemblyai":
+            return "AssemblyAI"
         artifacts = getattr(state, "artifacts", {}) if state else {}
         if artifacts.get("transcript_segments") and not settings.get("transcription_signature") and not settings.get("ocr_transcription_signature"):
             return "Imported SRT"
@@ -6096,6 +6203,7 @@ class VideoTranslatorGUI(QMainWindow):
             "piper": "Piper",
             "vieneu": "VieNeu",
             "omnivoice": "OmniVoice",
+            "omnivoice_api": "OmniVoice Studio",
             "capcut": "CapCut",
             "kokoro": "Kokoro",
             "edgetts": "Edge TTS",
@@ -6217,6 +6325,7 @@ class VideoTranslatorGUI(QMainWindow):
                 # require regenerating audio after this stage was completed.
                 translated and not self._pipeline_active
                 and self.get_output_mode_key() in ("voice", "both")
+                and VideoTranslatorGUI._voice_generation_selection_ready(self)
             )
         if hasattr(self, "_generate_tts_skip_action"):
             self._generate_tts_skip_action.setEnabled(
@@ -7251,7 +7360,8 @@ class VideoTranslatorGUI(QMainWindow):
                 # outline. Update that filter with the same time-filtered
                 # regions; otherwise a filter applied at playback start
                 # continues blurring after the outline has disappeared.
-                suppressed_id = self._deferred_effect_layer_id_for("blur")
+                suppressed_id = (self._deferred_effect_layer_id_for("blur")
+                                 if getattr(self.media_player, "backend_name", "") != "qt" else "")
                 effect_regions = [
                     region for region, layer in zip(overlay_regions, active_layers)
                     if str(getattr(layer, "id", "")) != suppressed_id
@@ -7270,7 +7380,8 @@ class VideoTranslatorGUI(QMainWindow):
             )
         )
         blur_effect_regions = []
-        suppressed_blur_id = self._deferred_effect_layer_id_for("blur")
+        suppressed_blur_id = (self._deferred_effect_layer_id_for("blur")
+                              if getattr(self.media_player, "backend_name", "") != "qt" else "")
         for track in self.timeline._timeline.tracks:
             if str(getattr(track, "name", "")) != "B1":
                 continue
@@ -10324,7 +10435,12 @@ class VideoTranslatorGUI(QMainWindow):
         start, end = float(config["start"]), float(config["end"])
         engine_name = str(config["engine"])
         mode = str(config["mode"])
-        if engine_name == "whisper" and not self.ensure_required_resources(t("Range Transcription"), include_whisper=True):
+        if engine_name == "whisper" and not self.ensure_required_resources(
+            t("Range Transcription"), include_whisper=True, transcription_engine=engine_name,
+        ):
+            return
+        if engine_name == "assemblyai" and not assemblyai_api_key():
+            QMessageBox.warning(self, t("Transcribe Selected Range"), t(ASSEMBLYAI_MISSING_KEY))
             return
         if engine_name == "sensevoice":
             service = self._resource_service()
@@ -10389,7 +10505,7 @@ class VideoTranslatorGUI(QMainWindow):
         ocr_backend = str(config.get("ocr_backend", "rapidocr")) if engine_name == "ocr" else "rapidocr"
         settings_summary = (
             f"model={model}, language={language}" if engine_name == "whisper"
-            else f"language={language}" if engine_name in ("sensevoice", "capcut")
+            else f"language={language}" if engine_name in ("sensevoice", "capcut", "assemblyai")
             else f"backend={ocr_backend}, region={ocr_region}, fps={ocr_fps or 'Settings default'}"
         )
         self.log(
@@ -10464,6 +10580,7 @@ class VideoTranslatorGUI(QMainWindow):
         engine_combo.addItem("Audio (SenseVoice) - Speed", "sensevoice")
         engine_combo.addItem("Audio (Whisper) - Quality", "whisper")
         engine_combo.addItem("CapCut API (Beta)", "capcut")
+        engine_combo.addItem(t("AssemblyAI (Cloud)"), "assemblyai")
         engine_combo.addItem("Video (OCR)", "ocr")
         current_engine = self.get_transcription_engine()
         watch_capcut_selection(engine_combo)
@@ -10607,6 +10724,9 @@ class VideoTranslatorGUI(QMainWindow):
             elif eng == "capcut":
                 audio_hint.setText(t("CapCut API extracts subtitles via cloud speech recognition."))
                 audio_hint.setVisible(True)
+            elif eng == "assemblyai":
+                audio_hint.setText(t("AssemblyAI sends only the selected audio range for transcription."))
+                audio_hint.setVisible(True)
             elif eng == "ocr":
                 audio_hint.setText(t("Language used for OCR recognition (Windows Media OCR requires matching language pack)."))
                 audio_hint.setVisible(True)
@@ -10638,10 +10758,23 @@ class VideoTranslatorGUI(QMainWindow):
         }
 
     def _apply_alternate_range_transcript(self, segments, start, end, mode):
-        fresh = [
-            {"start": max(float(start), float(seg.get("start", start))), "end": min(float(end), float(seg.get("end", end))), "text": str(seg.get("text", "")).strip()}
-            for seg in list(segments or []) if str(seg.get("text", "")).strip()
-        ]
+        fresh = []
+        for segment in segments or []:
+            text = str(segment.get("text", "")).strip()
+            left = max(float(start), float(segment.get("start", start)))
+            right = min(float(end), float(segment.get("end", end)))
+            if not text or left >= right:
+                continue
+            cue = {"start": left, "end": right, "text": text}
+            if segment.get("words"):
+                cue["words"] = [
+                    dict(word, start=max(left, word["start"]), end=min(right, word["end"]))
+                    for word in segment["words"]
+                    if max(left, word["start"]) < min(right, word["end"])
+                ]
+            fresh.append(cue)
+        if not fresh:
+            return
         if mode == "replace":
             self.current_segments = self._replace_subtitle_segments_in_range(
                 self.current_segments, fresh, start, end,
@@ -12965,6 +13098,8 @@ class VideoTranslatorGUI(QMainWindow):
         if self._preview_is_playing():
             return
         if self._blur_effect_enabled():
+            if getattr(self.media_player, "backend_name", "") == "qt" and self._update_compatible_blur_geometry():
+                return
             self._blur_region_preview_dirty = True
             # Even when the blur effect is on, the B1 track in the
             # timeline must stay in sync with the overlay regions. Without
@@ -12977,6 +13112,8 @@ class VideoTranslatorGUI(QMainWindow):
                     regions = self._current_blur_regions_payload() if hasattr(self, "_current_blur_regions_payload") else []
                     self.timeline.sync_blur_regions(regions)
                     self.schedule_timeline_project_persist(blur_state=True)
+                    if getattr(self.media_player, "backend_name", "") == "qt":
+                        self.apply_preview_blur_region(regions=regions)
                 except Exception:
                     pass
             return
@@ -12985,6 +13122,32 @@ class VideoTranslatorGUI(QMainWindow):
         if hasattr(self, "timeline"):
             regions = self._current_blur_regions_payload() if hasattr(self, "_current_blur_regions_payload") else []
             self.timeline.sync_blur_regions(regions)
+
+    def _update_compatible_blur_geometry(self):
+        selected_id = self._deferred_effect_layer_id_for("blur")
+        if not selected_id:
+            return False
+        timeline = getattr(getattr(self, "timeline", None), "_timeline", None)
+        active_layers = [
+            layer for track in getattr(timeline, "tracks", ()) if track.name == "B1"
+            for layer in track.layers if self._layer_is_active_at_preview_time(layer)
+        ]
+        regions = self.video_view.get_blur_region_normalized()
+        if isinstance(regions, dict):
+            regions = [regions]
+        if not regions or len(regions) != len(active_layers):
+            return False
+        for layer, region in zip(active_layers, regions):
+            if layer.id == selected_id:
+                layer.position_x = region["x"]
+                layer.position_y = region["y"]
+                layer.width = region["width"]
+                layer.height = region["height"]
+            region.update(blur_strength=layer.blur_strength, blur_opacity=layer.blur_opacity,
+                          pixelate=layer.pixelate, pixelate_size=layer.pixelate_size)
+        self.apply_preview_blur_region(regions=regions)
+        self.schedule_timeline_project_persist(blur_state=True)
+        return True
 
     def apply_preview_blur_region(self, *, regions=None, force: bool = False):
         if not hasattr(self, "media_player") or not hasattr(self, "video_view"):
@@ -12997,7 +13160,8 @@ class VideoTranslatorGUI(QMainWindow):
             blur_region = regions
         else:
             blur_region = self._current_blur_regions_payload()
-            suppressed_id = self._deferred_effect_layer_id_for("blur")
+            suppressed_id = (self._deferred_effect_layer_id_for("blur")
+                             if getattr(self.media_player, "backend_name", "") != "qt" else "")
             if suppressed_id and isinstance(blur_region, list):
                 blur_layers = []
                 timeline_model = getattr(getattr(self, "timeline", None), "_timeline", None)
@@ -13687,7 +13851,7 @@ class VideoTranslatorGUI(QMainWindow):
             button.setText(t("Preview"))
         if hasattr(self, "preview_voice_btn") and self.preview_voice_btn is not None:
             self.preview_voice_btn.setText(t("Preview Selected Voice"))
-            self.preview_voice_btn.setEnabled(True)
+            self.preview_voice_btn.setEnabled(VideoTranslatorGUI._voice_generation_selection_ready(self))
 
     def _play_voice_preview_entry(self, entry: dict, button: QPushButton | None = None):
         try:
@@ -13903,7 +14067,7 @@ class VideoTranslatorGUI(QMainWindow):
 
     def on_voice_sample_preview_ready(self, audio_path: str, error: str):
         if hasattr(self, "preview_voice_btn"):
-            self.preview_voice_btn.setEnabled(True)
+            self.preview_voice_btn.setEnabled(VideoTranslatorGUI._voice_generation_selection_ready(self))
             self.preview_voice_btn.setText(t("Preview Selected Voice"))
         self._voice_sample_preview_thread = None
         if hasattr(self, "omnivoice_quality_combo"):
@@ -15267,7 +15431,10 @@ class VideoTranslatorGUI(QMainWindow):
             self._refresh_audio_inspector_dub_voice_buttons()
         generated_mode = not self.using_existing_audio_source()
         if hasattr(self, "voiceover_btn"):
-            self.voiceover_btn.setEnabled(translation_ready and has_translated_text and generated_mode and mode in ("voice", "both"))
+            self.voiceover_btn.setEnabled(
+                translation_ready and has_translated_text and generated_mode and mode in ("voice", "both")
+                and VideoTranslatorGUI._voice_generation_selection_ready(self)
+            )
         preview_enabled = v_ok and not voice_running
         if hasattr(self, "quick_preview_btn"):
             self.quick_preview_btn.setEnabled(preview_enabled)
@@ -15371,7 +15538,9 @@ class VideoTranslatorGUI(QMainWindow):
             self.mixed_audio_edit.setEnabled(mode in ("voice", "both") and bool(hasattr(self, "use_existing_audio_radio") and self.use_existing_audio_radio.isChecked()))
         if hasattr(self, "preview_voice_btn"):
             self.preview_voice_btn.setVisible(True)
-            self.preview_voice_btn.setEnabled(bool(self.voice_catalog_entries_all))
+            self.preview_voice_btn.setEnabled(
+                bool(self.voice_catalog_entries_all) and VideoTranslatorGUI._voice_generation_selection_ready(self)
+            )
         has_timeline_segments = bool(self.get_active_segments())
         selected_overlay_is_splittable = False
         selected_layer_locked = False
@@ -15602,6 +15771,56 @@ class VideoTranslatorGUI(QMainWindow):
         self.refresh_ui_state()
         self._pipeline_advance("extraction")
 
+    def prepare_cleaner_audio(self):
+        for name in ("vocal_thread", "prepare_workflow_thread"):
+            worker = getattr(self, name, None)
+            if worker is not None and worker.isRunning():
+                return
+        state = self.ensure_current_project()
+        if state is None:
+            return
+        if resolve_clean_background(state):
+            self.statusBar().showMessage(t("Clean background is ready for export."), 5000)
+            return
+        video_path = self.video_path_edit.text().strip()
+        model_path = bin_path("UVR-MDX-NET-Inst_HQ_3.onnx")
+        if not os.path.isfile(model_path):
+            self.show_error(t("Cleaner voice"), t("Vocal separation model is missing."), model_path)
+            return
+        audio = self._normalize_local_file_path(state.artifacts.get("extracted_audio"))
+        if not os.path.isfile(audio):
+            audio = os.path.join(state.project_root, "source", "cleaner_input.wav")
+        self.prepare_cleaner_audio_btn.setEnabled(False)
+        worker = VocalSeparationWorker(audio, os.path.join(state.project_root, "audio", "cleaner_export"),
+                                       source_video=video_path)
+        worker.project_root = state.project_root
+        self.vocal_thread = worker
+        worker.progress.connect(self._on_cleaner_audio_progress)
+        worker.finished.connect(self._on_cleaner_audio_finished)
+        worker.start()
+
+    @Slot(int, str)
+    def _on_cleaner_audio_progress(self, _percent, message):
+        self.statusBar().showMessage(message)
+
+    @Slot(str, str, str)
+    def _on_cleaner_audio_finished(self, _vocals, background, error):
+        worker = self.sender()
+        if worker is None or worker is not self.vocal_thread:
+            return
+        self.prepare_cleaner_audio_btn.setEnabled(True)
+        state = self.current_project_state
+        if state is None or state.project_root != worker.project_root:
+            return
+        if error or not os.path.isfile(background):
+            self.show_error(t("Cleaner voice"), t("Could not prepare the clean background."), error)
+            return
+        state.set_artifact("no_vocals", background)
+        self.project_service.save_project(state)
+        message = t("Clean background is ready for export.")
+        self.log(message)
+        self.statusBar().showMessage(message, 5000)
+
     def run_vocal_separation(self):
         audio_src = self.audio_source_edit.text()
         if not audio_src or not os.path.exists(audio_src):
@@ -15675,7 +15894,11 @@ class VideoTranslatorGUI(QMainWindow):
         self.refresh_ui_state()
 
     def run_transcription(self):
-        is_ocr = self.get_transcription_engine() == "ocr"
+        engine = self.get_transcription_engine()
+        if engine == "assemblyai" and not assemblyai_api_key():
+            QMessageBox.warning(self, t("Transcription"), t(ASSEMBLYAI_MISSING_KEY))
+            return
+        is_ocr = engine == "ocr"
         if not self.ensure_required_resources(
             "Transcription",
             include_whisper=not is_ocr,
@@ -16295,7 +16518,7 @@ class VideoTranslatorGUI(QMainWindow):
 
     def on_voiceover_finished(self, voice_track, mixed, voice_segments, error):
         if hasattr(self, "voiceover_btn"):
-            self.voiceover_btn.setEnabled(True)
+            self.voiceover_btn.setEnabled(VideoTranslatorGUI._voice_generation_selection_ready(self))
             self.voiceover_btn.setText(t("Generate Voice / Mix"))
         self.progress_bar.setValue(100)
 
@@ -16580,7 +16803,7 @@ class VideoTranslatorGUI(QMainWindow):
             has_transcript=bool(self.current_segments or self.transcript_text.toPlainText().strip()),
             has_translation=self._translation_phase_complete(),
             same_language=self.get_source_language_code() == self.get_target_language_code(),
-            supports_voice=self.get_output_mode_key() in ("voice", "both"),
+            supports_voice=self.get_output_mode_key() in ("voice", "both") and VideoTranslatorGUI._voice_generation_selection_ready(self),
         )
         accepted = dialog.exec() == QDialog.Accepted
         transcribe = dialog.transcript.isChecked()
@@ -16763,17 +16986,7 @@ class VideoTranslatorGUI(QMainWindow):
                 self.media_player.setSource(QUrl())
             except Exception:
                 pass
-        if hasattr(self, "video_view"):
-            try:
-                blocked = self.video_view.blockSignals(True)
-                self.video_view.clear_blur_region()
-                if hasattr(self.video_view, "clear_logo"):
-                    self.video_view.clear_logo()
-                if hasattr(self.video_view, "clear_text"):
-                    self.video_view.clear_text()
-                self.video_view.blockSignals(blocked)
-            except Exception:
-                pass
+        self._clear_preview_overlays()
         self._logo_overlay_track = None
         self._logo_overlay_layer = None
         self._text_overlay_track = None
@@ -17095,7 +17308,7 @@ class VideoTranslatorGUI(QMainWindow):
         if hasattr(self, "media_player") and self.media_player is not None:
             try:
                 self.media_player.pause()
-                self.media_player.setSource("")
+                self.media_player.setSource(QUrl())
             except Exception:
                 pass
         self._terminate_workers(close_media=False)
@@ -17171,6 +17384,7 @@ class VideoTranslatorGUI(QMainWindow):
             "voice_thread",
             "_voice_sample_preview_thread",
             "_elevenlabs_sync_worker",
+            "_omnivoice_api_sync_worker",
             "transcription_thread",
             "_alternate_range_transcription_worker",
             "translation_thread",
@@ -17281,6 +17495,19 @@ class VideoTranslatorGUI(QMainWindow):
         from PySide6.QtCore import QTimer
         QTimer.singleShot(50, lambda: _check_finished(worker))
 
+    def _clear_preview_overlays(self):
+        view = getattr(self, "video_view", None)
+        if view is None:
+            return
+        with QSignalBlocker(view):
+            for name in ("clear_blur_region", "clear_logo", "clear_text"):
+                clear = getattr(view, name, None)
+                if callable(clear):
+                    try:
+                        clear()
+                    except RuntimeError as exc:
+                        print(f"[Preview] Could not clear overlay: {exc}")
+
     def closeEvent(self, event):
         try:
             if self.current_project_state and self.current_project_state.settings.get("processing_profile"):
@@ -17293,7 +17520,7 @@ class VideoTranslatorGUI(QMainWindow):
             # Block the blurRegionChanged signal during the clear so the
             # signal handler does not overwrite the saved state with an
             # empty regions list.
-            if hasattr(self, "video_view"):
+            if getattr(self, "_blur_region_signal_bound", False):
                 try:
                     self.video_view.blurRegionChanged.disconnect(self.on_preview_blur_region_changed)
                 except Exception:
@@ -17311,21 +17538,23 @@ class VideoTranslatorGUI(QMainWindow):
             # Preserve the complete project timeline on a normal application
             # close, including Text and Logo tracks. Optional layers are
             # removed only by the explicit clean/return workflow.
-            if hasattr(self, "video_view"):
-                self.video_view.clear_blur_region()
+            self._clear_preview_overlays()
             if hasattr(self, "media_player") and hasattr(self.media_player, "clear_mask_region"):
                 try:
                     self.media_player.clear_mask_region()
                 except Exception:
                     pass
             self.save_user_settings()
+            self.settings.sync()
             self.cleanup_temp_preview_files()
-            self._terminate_workers(close_media=True)
         finally:
-            super().closeEvent(event)
-            app_instance = QApplication.instance()
-            if app_instance is not None:
-                app_instance.quit()
+            try:
+                self._terminate_workers(close_media=True)
+            finally:
+                super().closeEvent(event)
+                app_instance = QApplication.instance()
+                if app_instance is not None:
+                    app_instance.quit()
 
     def toggle_play(self):
         toggle_play_impl(self)
@@ -17517,17 +17746,7 @@ class VideoTranslatorGUI(QMainWindow):
                 self.auto_frame_preview_timer.stop()
             if hasattr(self, "seek_frame_preview_timer"):
                 self.seek_frame_preview_timer.stop()
-            if hasattr(self, "video_view"):
-                try:
-                    blocked = self.video_view.blockSignals(True)
-                    self.video_view.clear_blur_region()
-                    if hasattr(self.video_view, "clear_logo"):
-                        self.video_view.clear_logo()
-                    if hasattr(self.video_view, "clear_text"):
-                        self.video_view.clear_text()
-                    self.video_view.blockSignals(blocked)
-                except Exception:
-                    pass
+            self._clear_preview_overlays()
             self._logo_overlay_track = None
             self._logo_overlay_layer = None
             self._text_overlay_track = None
@@ -17565,6 +17784,16 @@ class VideoTranslatorGUI(QMainWindow):
             if self.current_project_state.settings.get("processing_profile"):
                 from utils.performance_config import restore
                 restore(self,self.current_project_state.settings["processing_profile"])
+            elif hasattr(self, "omnivoice_studio_url_edit"):
+                from engines.omnivoice_api import studio_url
+                from utils.settings_utils import restore_omnivoice_studio_url
+
+                previous_url = studio_url()
+                url = restore_omnivoice_studio_url(self.settings)
+                self.omnivoice_studio_url_edit.setText(url)
+                if url != previous_url:
+                    self.omnivoice_api_status_label.clear()
+                    self.load_voice_preview_catalog()
 
             if hasattr(self, "timeline") and hasattr(self.timeline, "set_video_source"):
                 dur = 0.0

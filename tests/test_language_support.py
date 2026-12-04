@@ -45,11 +45,12 @@ class LanguageSupportTests(unittest.TestCase):
         ]
         def engines(code):
             return {key for _, key in available_voice_engines(code, voices)}
-        self.assertEqual(engines("ko"), {"elevenlabs", "omnivoice"})
-        self.assertEqual(engines("ru"), {"elevenlabs", "omnivoice"})
-        self.assertEqual(engines("fr"), {"elevenlabs", "omnivoice"})
-        self.assertEqual(engines("ja"), {"capcut", "elevenlabs", "omnivoice"})
-        self.assertEqual(engines("th"), {"capcut", "elevenlabs", "omnivoice"})
+        configurable = {"elevenlabs", "omnivoice", "omnivoice_api"}
+        self.assertEqual(engines("ko"), configurable)
+        self.assertEqual(engines("ru"), configurable)
+        self.assertEqual(engines("fr"), configurable)
+        self.assertEqual(engines("ja"), configurable | {"capcut"})
+        self.assertEqual(engines("th"), configurable | {"capcut"})
         self.assertTrue({"piper", "vieneu"} <= engines("vi"))
         self.assertFalse(voice_matches_language({"provider": "piper", "language": "vi"}, "ko"))
         self.assertFalse(voice_matches_language({"provider": "vieneu", "language": "multilingual"}, "de"))

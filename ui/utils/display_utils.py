@@ -1,8 +1,9 @@
 import os
 
 import sys
+from contextlib import nullcontext
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QObject, QSignalBlocker, QUrl
 from PySide6.QtWidgets import QLabel, QMessageBox, QDialog, QScrollArea, QVBoxLayout
 
 try:
@@ -115,9 +116,14 @@ def show_processed_files(gui):
 
 def cleanup_temp_preview_files(gui):
     try:
-        if getattr(gui, "media_player", None):
-            gui.media_player.stop()
-            gui.media_player.setSource(QUrl())
+        player = getattr(gui, "media_player", None)
+        if player is not None:
+            # Qt can emit positionChanged inside stop(). The timeline must not
+            # change the audio output volume while the player is stopping.
+            block_signals = QSignalBlocker(player) if isinstance(player, QObject) else nullcontext()
+            with block_signals:
+                player.stop()
+                player.setSource(QUrl())
     except Exception:
         pass
 

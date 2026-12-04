@@ -44,7 +44,7 @@ class TestWindowsProcessShutdown(unittest.TestCase):
                     for path in (root, root/'app', root/'ui'):
                         sys.path.insert(0, str(path))
                     os.environ['QT_QPA_PLATFORM'] = 'offscreen'
-                    from ui.gui import _manage_child_processes, VideoTranslatorGUI
+                    from ui.gui import _exit_editor, _manage_child_processes, VideoTranslatorGUI
                     from PySide6.QtCore import QThread, QTimer
                     from PySide6.QtWidgets import QApplication
                     assert _manage_child_processes(), 'Windows job initialization failed'
@@ -86,7 +86,7 @@ class TestWindowsProcessShutdown(unittest.TestCase):
                     else:
                         QTimer.singleShot(300, gui.close)
                     code = app.exec()
-                    os._exit(code)
+                    _exit_editor(code)
                 """), encoding="utf-8")
                 pids_path = work / "pids.json"
                 process = subprocess.Popen(

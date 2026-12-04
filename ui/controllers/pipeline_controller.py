@@ -513,6 +513,7 @@ class PipelineController:
             remote_api_token=self.local_worker_api_token,
             force_remote_api=True,
             force_transcription=self.force_transcription or self.target_stage == "transcript",
+            transcript_only=self.target_stage == "transcript",
             subtitle_presentation=self.gui.subtitle_presentation_controller.export_settings() if hasattr(self.gui, "subtitle_presentation_controller") else None,
         )
         
@@ -644,7 +645,8 @@ class PipelineController:
             if self.gui.get_transcription_engine() == "ocr":
                 self.gui.toggle_ocr_overlay_visibility(False)
                 self.gui.log("[OCR Region] Hidden after OCR transcription completed.")
-            self._notify_translation_fallback_if_used()
+            if self.target_stage != "transcript":
+                self._notify_translation_fallback_if_used()
         except Exception as e:
             self.gui.log(f"[Pipeline] Error reloading state: {e}")
 

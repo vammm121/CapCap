@@ -1,7 +1,8 @@
 import os
 import time
 
-from PySide6.QtCore import QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtWidgets import QMessageBox
 
 from .media_backend import create_media_backend, get_mpv_startup_diagnostic
 
@@ -47,16 +48,18 @@ def setup_media_player(gui):
                 gui.log(f"[Preview] Advanced Video Preview unavailable ({stage}): {technical or summary}")
 
             def _show_preview_warning():
-                # The fallback is intentional and safe, but advanced MPV-only
-                # preview features are unavailable. Keep the dialog concise;
-                # the detailed loader error is preserved in the runtime log.
-                from PySide6.QtWidgets import QMessageBox
-                QMessageBox.warning(
-                    gui,
+                warning = QMessageBox(
+                    QMessageBox.Icon.Warning,
                     t("Advanced Video Preview Unavailable"),
                     f"{t('Advanced Video Preview is unavailable.')}\n\n{t('Reason:')} {summary}\n\n"
                     f"{t('CapCap will use the compatible preview instead. See Logs for technical details.')}",
+                    QMessageBox.StandardButton.Ok,
+                    gui,
                 )
+                warning.setWindowModality(Qt.WindowModality.NonModal)
+                warning.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+                warning.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+                warning.show()
 
             QTimer.singleShot(0, _show_preview_warning)
 
